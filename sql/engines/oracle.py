@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 # https://stackoverflow.com/questions/7942520/relationship-between-catalog-schema-user-and-database-instance
 import logging
+import os
 import traceback
 import re
 import sqlparse
@@ -16,11 +17,42 @@ from sql.utils.sql_utils import (
     get_exec_sqlitem_list,
 )
 from . import EngineBase
-import cx_Oracle
+
+try:
+    import cx_Oracle
+
+    _ORACLE_DRIVER = "cx_Oracle"
+except ImportError:  # pragma: no cover - 取决于运行环境安装的 Oracle 驱动
+    # engine_map 启动时会导入全部启用的引擎模块，驱动缺失不应影响其他引擎。
+    # cx_Oracle 已停止维护，官方继任者 oracledb 的 API 基本兼容。
+    try:
+        import oracledb as cx_Oracle
+
+        _ORACLE_DRIVER = "oracledb"
+    except ImportError:
+        cx_Oracle = None
+        _ORACLE_DRIVER = None
 from .models import ResultSet, ReviewSet, ReviewResult
 from sql.utils.data_masking import simple_column_mask
 
 logger = logging.getLogger("default")
+_oracle_client_lock = threading.Lock()
+
+
+def _init_oracledb_thick_mode():
+    """oracledb thin 模式仅支持 Oracle 12.1+，配置 Instant Client 后切 thick 模式以兼容旧库。"""
+    lib_dir = os.environ.get("ORACLE_CLIENT_LIB_DIR", "").strip()
+    if not lib_dir or not cx_Oracle.is_thin_mode():
+        return
+    with _oracle_client_lock:
+        if not cx_Oracle.is_thin_mode():
+            return
+        try:
+            cx_Oracle.init_oracle_client(lib_dir=lib_dir)
+        except Exception as exc:
+            raise RuntimeError(
+                f"初始化 Oracle Instant Client 失败（ORACLE_CLIENT_LIB_DIR={lib_dir}）：{exc}"
+            ) from exc
 
 
 class OracleEngine(EngineBase):
@@ -35,20 +67,39 @@ class OracleEngine(EngineBase):
     def get_connection(self, db_name=None):
         if self.conn:
             return self.conn
+        if cx_Oracle is None:
+            raise RuntimeError(
+                "Oracle 引擎依赖未安装，无法连接 Oracle 实例：请安装 cx_Oracle，"
+                "或安装其官方继任者 oracledb（pip install oracledb，thin 模式无需 Oracle Client）。"
+            )
         if self.sid:
             dsn = cx_Oracle.makedsn(self.host, self.port, self.sid)
-            self.conn = cx_Oracle.connect(
-                self.user, self.password, dsn=dsn, encoding="UTF-8", nencoding="UTF-8"
-            )
         elif self.service_name:
             dsn = cx_Oracle.makedsn(
                 self.host, self.port, service_name=self.service_name
             )
-            self.conn = cx_Oracle.connect(
-                self.user, self.password, dsn=dsn, encoding="UTF-8", nencoding="UTF-8"
-            )
         else:
             raise ValueError("sid 和 dsn 均未填写, 请联系管理页补充该实例配置.")
+        connect_kwargs = {
+            "user": self.user,
+            "password": self.password,
+            "dsn": dsn,
+        }
+        if _ORACLE_DRIVER == "cx_Oracle":
+            # oracledb 不再支持 encoding/nencoding 参数
+            connect_kwargs.update(encoding="UTF-8", nencoding="UTF-8")
+        if _ORACLE_DRIVER == "oracledb":
+            _init_oracledb_thick_mode()
+        try:
+            self.conn = cx_Oracle.connect(**connect_kwargs)
+        except Exception as exc:
+            if _ORACLE_DRIVER == "oracledb" and "DPY-3010" in str(exc):
+                raise RuntimeError(
+                    "目标 Oracle 数据库版本低于 12.1，oracledb thin 模式不支持。"
+                    "请安装 Oracle Instant Client 19c，并在 .env 中设置 "
+                    "ORACLE_CLIENT_LIB_DIR 指向其解压目录，引擎会自动切换 thick 模式。"
+                ) from exc
+            raise
         return self.conn
 
     name = "Oracle"
