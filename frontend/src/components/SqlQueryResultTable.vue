@@ -16,6 +16,7 @@ import {
   Download,
   FullScreen,
   Close,
+  Document,
 } from "@element-plus/icons-vue";
 import type { QueryResultEnvelope } from "@/api/sqlquery";
 import TruncateCell from "@/components/TruncateCell.vue";
@@ -40,6 +41,8 @@ const emit = defineEmits<{
 }>();
 
 const SQL_COLUMNS = new Set(["sql", "sqllog", "sql_text"]);
+/** Mongo 引擎附加的整文档 JSON 列，默认隐藏，通过「完整文档」抽屉查看 */
+const MONGO_DOCUMENT_COLUMN = "mongodballdata";
 
 function isSqlColumn(col: string): boolean {
   return SQL_COLUMNS.has(col.toLowerCase());
@@ -100,9 +103,11 @@ const visibleColumns = ref<string[]>([]);
 watch(
   columnList,
   (cols) => {
-    visibleColumns.value = [...cols];
+    // 整文档 JSON 列体积大且与其它列重复，默认不展示；仍可在「列」面板中勾选
+    visibleColumns.value = cols.filter((c) => c !== MONGO_DOCUMENT_COLUMN);
+    if (!visibleColumns.value.length) visibleColumns.value = [...cols];
     if (cols.length && !cols.includes(filterDraft.value.column)) {
-      filterDraft.value.column = cols[0];
+      filterDraft.value.column = visibleColumns.value[0] ?? cols[0];
     }
     filters.value = filters.value.filter((f) => cols.includes(f.column));
   },
@@ -214,6 +219,26 @@ const pagedRows = computed(() => {
 
 const selectedRow = computed(() => selectedCell.value?.row ?? null);
 
+const hasMongoDocumentColumn = computed(() =>
+  columnList.value.includes(MONGO_DOCUMENT_COLUMN)
+);
+const jsonDrawerVisible = ref(false);
+/** 右侧抽屉展示当前选中行的完整文档（Mongo 查询才有 mongodballdata） */
+const mongoRowJson = computed(() => {
+  const row = selectedRow.value ?? pagedRows.value[0];
+  return row ? formatCell(row[MONGO_DOCUMENT_COLUMN]) : "";
+});
+
+function openMongoDocument() {
+  if (!selectedCell.value && pagedRows.value.length && visibleColumnList.value.length) {
+    selectedCell.value = {
+      row: pagedRows.value[0],
+      col: visibleColumnList.value[0],
+    };
+  }
+  jsonDrawerVisible.value = true;
+}
+
 const isTruncated = computed(
   () => props.limitNum > 0 && objectRows.value.length >= props.limitNum
 );
@@ -256,6 +281,7 @@ watch(
     sortProp.value = "";
     sortOrder.value = "";
     selectedCell.value = null;
+    jsonDrawerVisible.value = false;
   }
 );
 
@@ -814,6 +840,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
           </el-dropdown>
 
           <el-button
+            v-if="hasMongoDocumentColumn"
+            size="small"
+            :icon="Document"
+            :disabled="!mongoRowJson"
+            @click="openMongoDocument"
+          >
+            完整文档
+          </el-button>
+
+          <el-button
             size="small"
             :icon="fullscreen ? Close : FullScreen"
             @click="toggleFullscreen"
@@ -886,6 +922,28 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
           @size-change="onPageSizeChange"
         />
       </div>
+
+      <!-- Mongo 查询：整条文档的 JSON 默认不占一列，按需在抽屉中查看当前行 -->
+      <el-drawer
+        v-if="hasMongoDocumentColumn"
+        v-model="jsonDrawerVisible"
+        title="完整文档 JSON"
+        size="45%"
+      >
+        <div class="mongo-json-panel">
+          <div class="mongo-json-head">
+            <el-tag size="small" type="info">当前选中行</el-tag>
+            <el-button
+              size="small"
+              :icon="CopyDocument"
+              @click="copyText(mongoRowJson, '完整文档 JSON')"
+            >
+              复制
+            </el-button>
+          </div>
+          <pre class="mongo-json-text">{{ mongoRowJson }}</pre>
+        </div>
+      </el-drawer>
     </template>
 
     <!-- 未执行 -->
@@ -1046,6 +1104,36 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 :deep(.cell-selected) {
   background: var(--el-color-primary-light-8) !important;
   box-shadow: inset 0 0 0 1px var(--el-color-primary-light-5);
+}
+
+.mongo-json-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+}
+
+.mongo-json-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.mongo-json-text {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px;
+  max-height: calc(100vh - 170px);
+  overflow: auto;
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--dbshield-border-light);
+  border-radius: 10px;
+  font-family: var(--dbshield-font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 </style>
 

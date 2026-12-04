@@ -1622,13 +1622,93 @@ class TestParseTuple:
         assert "mongodballdata" in columns
         assert len(rows) == 1
 
+    def test_parse_tuple_columns_come_from_returned_documents(self, mongo_engine):
+        # 集合抽样多出来的字段不应成为结果列（与 dbx 一致）
+        mongo_engine.get_all_columns_by_tb = MagicMock(
+            return_value=MagicMock(rows=["_id", "courseCategoryId"])
+        )
+        cursor = [
+            {"_id": "1", "schoolYear": "2024-2025"},
+            {"_id": "2", "schoolYear": "2024-2025"},
+        ]
+        rows, columns = mongo_engine.parse_tuple(cursor, "test_db", "test")
+        assert columns == ["mongodballdata", "_id", "schoolYear"]
+        assert rows[0] == (
+            json.dumps(cursor[0], ensure_ascii=False, indent=2, separators=(",", ":")),
+            "1",
+            "2024-2025",
+        )
+        assert all("(N/A)" not in str(item) for row in rows for item in row)
+        mongo_engine.get_all_columns_by_tb.assert_not_called()
+
+    def test_parse_tuple_empty_result_keeps_collection_columns(self, mongo_engine):
+        mongo_engine.get_all_columns_by_tb = MagicMock(
+            return_value=MagicMock(rows=["_id", "name"])
+        )
+        rows, columns = mongo_engine.parse_tuple([], "test_db", "test")
+        assert rows == ()
+        assert columns == ["mongodballdata", "_id", "name"]
+
     def test_parse_tuple_array_value(self, mongo_engine):
         cursor = [{"_id": "1", "arr": [1, 2, 3]}]
         rows, _ = mongo_engine.parse_tuple(
             cursor, "test_db", "test", projection={"arr": 1}
         )
-        # 数组被转换为 "(array) N Elements"
-        assert any("Elements" in str(item) for row in rows for item in row)
+        # 数组直接展示内容，不再只给元素个数
+        assert rows[0][1] == "[1, 2, 3]"
+
+    def test_parse_tuple_array_of_strings(self, mongo_engine):
+        cursor = [
+            {
+                "_id": "1",
+                "classes": ["25环境一班", "25视觉二班", "24环境一班", "25视觉一班"],
+            }
+        ]
+        rows, _ = mongo_engine.parse_tuple(
+            cursor, "test_db", "test", projection={"classes": 1}
+        )
+        assert rows[0][1] == '["25环境一班", "25视觉二班", "24环境一班", "25视觉一班"]'
+
+    def test_parse_tuple_nested_document_uses_shell_literals(self, mongo_engine):
+        cursor = [
+            {
+                "_id": "1",
+                "profile": {
+                    "name": "张三",
+                    "classes": ["25环境一班", "25视觉二班"],
+                    "oid": {"$oid": "507f1f77bcf86cd799439011"},
+                    "born": {"$date": 1704067200000},
+                },
+            }
+        ]
+        rows, _ = mongo_engine.parse_tuple(
+            cursor, "test_db", "test", projection={"profile": 1}
+        )
+        assert rows[0][1] == (
+            '{"name": "张三", "classes": ["25环境一班", "25视觉二班"], '
+            '"oid": ObjectId("507f1f77bcf86cd799439011"), '
+            '"born": ISODate("2024-01-01T00:00:00.000Z")}'
+        )
+
+    def test_parse_tuple_array_with_bson_wrappers(self, mongo_engine):
+        cursor = [
+            {
+                "_id": "1",
+                "items": [
+                    {"$oid": "507f1f77bcf86cd799439011"},
+                    {"$numberLong": "219034306784399364"},
+                    {"$date": {"$numberLong": "1704067200000"}},
+                ],
+            }
+        ]
+        rows, _ = mongo_engine.parse_tuple(
+            cursor, "test_db", "test", projection={"items": 1}
+        )
+        assert rows[0][1] == (
+            '[ObjectId("507f1f77bcf86cd799439011"), '
+            'NumberLong("219034306784399364"), '
+            'ISODate("2024-01-01T00:00:00.000Z")]'
+        )
 
     def test_parse_tuple_missing_field(self, mongo_engine):
         cursor = [{"_id": "1"}]

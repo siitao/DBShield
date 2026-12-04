@@ -1702,8 +1702,13 @@ class MongoEngine(EngineBase):
             for k in projection.keys():
                 columns.append(k)
         else:
-            result = self.get_all_columns_by_tb(db_name=db_name, tb_name=tb_name)
-            columns = result.rows
+            # 列取自本次返回文档的字段并集（与 dbx 一致），
+            # 不抽样集合里其它文档的字段，避免结果中多出整列 (N/A)
+            columns = []
+            if not cursor:
+                # 空结果仍用集合字段作为表头提示，保持原有展示
+                result = self.get_all_columns_by_tb(db_name=db_name, tb_name=tb_name)
+                columns = result.rows
         columns.insert(0, "mongodballdata")  # 隐藏JSON结果列
         columns = self.fill_query_columns(cursor, columns)
 
@@ -1715,30 +1720,117 @@ class MongoEngine(EngineBase):
             for key in columns[1:]:
                 if key in ro:
                     value = ro[key]
-                    if isinstance(value, list):
-                        value = "(array) %d Elements" % len(value)
-                    re_oid = re.compile(r"{\'\$oid\': \'[0-9a-f]{24}\'}")
-                    re_date = re.compile(r"{\'\$date\': [0-9]{13}}")
-                    # 转换$oid
-                    ff = re.findall(re_oid, str(value))
-                    for ii in ff:
-                        value = str(value).replace(
-                            ii, "ObjectId(" + ii.split(":")[1].strip()[:-1] + ")"
-                        )
-                    # 转换时间戳$date
-                    dd = re.findall(re_date, str(value))
-                    for d in dd:
-                        t = int(d.split(":")[1].strip()[:-1])
-                        e = datetime.datetime.fromtimestamp(t / 1000)
-                        value = str(value).replace(
-                            d, e.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                        )
+                    if isinstance(value, list) or (
+                        isinstance(value, dict) and not self._is_ejson_scalar(value)
+                    ):
+                        # 数组/子文档直接展示内容（mongosh 风格），不再只给元素个数
+                        value = self._mongo_shell_literal(value)
+                    else:
+                        re_oid = re.compile(r"{\'\$oid\': \'[0-9a-f]{24}\'}")
+                        re_date = re.compile(r"{\'\$date\': [0-9]{13}}")
+                        # 转换$oid
+                        ff = re.findall(re_oid, str(value))
+                        for ii in ff:
+                            value = str(value).replace(
+                                ii, "ObjectId(" + ii.split(":")[1].strip()[:-1] + ")"
+                            )
+                        # 转换时间戳$date
+                        dd = re.findall(re_date, str(value))
+                        for d in dd:
+                            t = int(d.split(":")[1].strip()[:-1])
+                            e = datetime.datetime.fromtimestamp(t / 1000)
+                            value = str(value).replace(
+                                d, e.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                            )
                     row.append(str(value))
                 else:
                     row.append("(N/A)")
             rows.append(tuple(row))
             row.clear()
         return tuple(rows), columns
+
+    _EJSON_WRAPPER_LITERALS = {
+        "$numberLong": "NumberLong",
+        "$numberInt": "NumberInt",
+        "$numberDouble": "NumberDouble",
+        "$numberDecimal": "NumberDecimal",
+    }
+
+    @classmethod
+    def _is_ejson_scalar(cls, value):
+        """扩展 JSON 的单值包装（如 {"$oid": "..."}）仍走旧的顶层格式化逻辑"""
+        if not isinstance(value, dict) or len(value) != 1:
+            return False
+        key = next(iter(value))
+        return (
+            key in ("$oid", "$date", "$minKey", "$maxKey")
+            or key in cls._EJSON_WRAPPER_LITERALS
+        )
+
+    @classmethod
+    def _mongo_shell_literal(cls, value):
+        """按 mongosh 的展示方式序列化数组/子文档，便于在表格单元格中直接阅读"""
+        if value is None:
+            return "null"
+        if isinstance(value, (bool, int, float)):
+            return json.dumps(value)
+        if isinstance(value, str):
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, list):
+            return "[%s]" % ", ".join(cls._mongo_shell_literal(v) for v in value)
+        if isinstance(value, dict):
+            keys = list(value)
+            if len(keys) == 1:
+                rendered = cls._ejson_wrapper_literal(keys[0], value[keys[0]])
+                if rendered is not None:
+                    return rendered
+            return "{%s}" % ", ".join(
+                "%s: %s"
+                % (
+                    json.dumps(str(k), ensure_ascii=False),
+                    cls._mongo_shell_literal(v),
+                )
+                for k, v in value.items()
+            )
+        return json.dumps(str(value), ensure_ascii=False)
+
+    @classmethod
+    def _ejson_wrapper_literal(cls, key, inner):
+        if key == "$oid" and isinstance(inner, str):
+            return "ObjectId(%s)" % json.dumps(inner)
+        if key in cls._EJSON_WRAPPER_LITERALS and isinstance(inner, str):
+            return "%s(%s)" % (cls._EJSON_WRAPPER_LITERALS[key], json.dumps(inner))
+        if key == "$minKey":
+            return "MinKey()"
+        if key == "$maxKey":
+            return "MaxKey()"
+        if key == "$date":
+            return cls._mongo_date_literal(inner)
+        return None
+
+    @staticmethod
+    def _mongo_date_literal(inner):
+        if isinstance(inner, str):
+            return "ISODate(%s)" % json.dumps(inner)
+        if isinstance(inner, (int, float)):
+            millis = int(inner)
+        elif isinstance(inner, dict) and isinstance(inner.get("$numberLong"), str):
+            try:
+                millis = int(inner["$numberLong"])
+            except ValueError:
+                return None
+        else:
+            return None
+        try:
+            dt = datetime.datetime.fromtimestamp(
+                millis / 1000, tz=datetime.timezone.utc
+            )
+        except (OverflowError, OSError, ValueError):
+            return None
+        return 'ISODate("%s.%03dZ")' % (
+            dt.strftime("%Y-%m-%dT%H:%M:%S"),
+            dt.microsecond // 1000,
+        )
 
     @staticmethod
     def fill_query_columns(cursor, columns):
