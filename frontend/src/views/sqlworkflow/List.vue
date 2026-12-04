@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted } from "vue";
 import { useRouter } from "vue-router";
+import { useMediaQuery } from "@vueuse/core";
 import { Search, Refresh, Document } from "@element-plus/icons-vue";
 import { useAuthStore } from "@/stores/auth";
 import { fetchUserInstances, type GroupInstanceRow } from "@/api/group";
@@ -15,6 +16,7 @@ import {
 
 const auth = useAuthStore();
 const router = useRouter();
+const isMobile = useMediaQuery("(max-width: 767px)");
 
 const loading = ref(false);
 const list = ref<SqlWorkflowRow[]>([]);
@@ -130,12 +132,19 @@ onMounted(() => {
 <template>
   <div class="sqlworkflow-page">
     <el-card shadow="never" class="filter-card">
-      <el-form :inline="true" :model="query" @submit.prevent>
+      <el-form
+        class="filter-form"
+        :inline="!isMobile"
+        :label-position="isMobile ? 'top' : 'right'"
+        :model="query"
+        @submit.prevent
+      >
         <el-form-item label="工单名称">
           <el-input
             v-model="query.workflow_name"
             placeholder="支持模糊匹配"
             clearable
+            :style="isMobile ? { width: '100%' } : undefined"
             @keyup.enter="onSearch"
           />
         </el-form-item>
@@ -144,7 +153,7 @@ onMounted(() => {
             v-model="query.status"
             placeholder="全部"
             clearable
-            style="width: 160px"
+            :style="{ width: isMobile ? '100%' : '160px' }"
           >
             <el-option
               v-for="(v, k) in WORKFLOW_STATUS"
@@ -160,7 +169,7 @@ onMounted(() => {
             placeholder="全部"
             clearable
             filterable
-            style="width: 200px"
+            :style="{ width: isMobile ? '100%' : '200px' }"
           >
             <el-option
               v-for="i in instanceOptions"
@@ -178,7 +187,7 @@ onMounted(() => {
             range-separator="-"
             start-placeholder="开始"
             end-placeholder="结束"
-            style="width: 240px"
+            :style="{ width: isMobile ? '100%' : '240px' }"
           />
         </el-form-item>
         <el-form-item class="filter-actions">
@@ -197,7 +206,98 @@ onMounted(() => {
     </el-card>
 
     <el-card shadow="never">
-      <el-table v-loading="loading" :data="list" stripe border style="width: 100%">
+      <!-- 手机：卡片列表（8 列宽表在手机上横向滚动可用性差） -->
+      <div v-if="isMobile" v-loading="loading" class="wf-cards">
+        <el-empty
+          v-if="!list.length && !loading"
+          description="暂无工单"
+          :image-size="80"
+        />
+        <el-card
+          v-for="row in list"
+          :key="row.workflow_id"
+          shadow="never"
+          class="wf-card"
+        >
+          <div class="wf-card-head">
+            <span class="wf-card-title" @click="goDetail(row as SqlWorkflowRow)">
+              {{ row.workflow.workflow_name }}
+            </span>
+            <el-tag
+              v-if="WORKFLOW_STATUS[row.workflow.status as string]"
+              :type="WORKFLOW_STATUS[row.workflow.status as string].type"
+              size="small"
+            >
+              {{ WORKFLOW_STATUS[row.workflow.status as string].label }}
+            </el-tag>
+            <span v-else class="wf-card-status">{{ row.workflow.status }}</span>
+          </div>
+          <div class="wf-card-meta">
+            <div class="meta-row">
+              <span class="meta-label">类型</span>
+              <span>
+                {{
+                  SYNTAX_TYPE[row.workflow.syntax_type as number] ||
+                  row.workflow.syntax_type
+                }}
+              </span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">发起人</span>
+              <span>{{ row.workflow.engineer_display }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">实例</span>
+              <span>
+                {{
+                  instanceMap[row.workflow.instance as number] ||
+                  row.workflow.instance
+                }}
+              </span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">数据库</span>
+              <span>{{ row.workflow.db_name }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">组</span>
+              <span>{{ row.workflow.group_name }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">备份</span>
+              <span>{{ row.workflow.is_backup ? "是" : "否" }}</span>
+            </div>
+          </div>
+          <div class="wf-card-foot">
+            <span class="wf-card-time">{{ row.workflow.create_time }}</span>
+            <div class="wf-card-actions">
+              <el-button
+                link
+                type="primary"
+                @click="goDetail(row as SqlWorkflowRow)"
+              >
+                查看详情
+              </el-button>
+              <el-button
+                link
+                type="primary"
+                @click="openLogs(row as SqlWorkflowRow)"
+              >
+                操作日志
+              </el-button>
+            </div>
+          </div>
+        </el-card>
+      </div>
+
+      <el-table
+        v-else
+        v-loading="loading"
+        :data="list"
+        stripe
+        border
+        style="width: 100%"
+      >
         <el-table-column type="index" label="#" width="55" />
         <el-table-column label="工单名称" min-width="180">
           <template #default="{ row }">
@@ -263,13 +363,18 @@ onMounted(() => {
         </el-table-column>
       </el-table>
 
-      <div class="pager">
+      <div class="pager" :class="{ 'pager--mobile': isMobile }">
         <el-pagination
           :current-page="query.page"
           :page-size="query.size"
           :page-sizes="[20, 30, 50, 100]"
           :total="total"
-          layout="total, sizes, prev, pager, next, jumper"
+          :layout="
+            isMobile
+              ? 'prev, pager, next'
+              : 'total, sizes, prev, pager, next, jumper'
+          "
+          :small="isMobile"
           background
           @current-change="onPageChange"
           @size-change="onSizeChange"
@@ -319,5 +424,117 @@ onMounted(() => {
   margin-top: 16px;
   display: flex;
   justify-content: flex-end;
+}
+
+.pager--mobile {
+  justify-content: center;
+}
+
+/* 手机端卡片列表 */
+.wf-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 120px;
+}
+
+.wf-card {
+  border-radius: 10px;
+  transition: border-color var(--dbshield-transition);
+
+  &:hover {
+    border-color: var(--el-color-primary-light-5);
+  }
+
+  :deep(.el-card__body) {
+    padding: 12px;
+  }
+}
+
+.wf-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wf-card-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--el-color-primary);
+  line-height: 1.4;
+  word-break: break-all;
+  cursor: pointer;
+}
+
+.wf-card-status {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.wf-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+
+.meta-row {
+  display: flex;
+  gap: 8px;
+  line-height: 1.5;
+}
+
+.meta-label {
+  flex: none;
+  width: 60px;
+  color: var(--el-text-color-secondary);
+}
+
+.wf-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dbshield-border-lighter);
+}
+
+.wf-card-time {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.wf-card-actions {
+  display: flex;
+  gap: 4px;
+
+  :deep(.el-button) {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 767px) {
+  .filter-form :deep(.el-form-item) {
+    margin-bottom: 12px;
+  }
+
+  .filter-form :deep(.el-form-item__label) {
+    padding-bottom: 4px;
+    line-height: 1.4;
+  }
+
+  .filter-actions :deep(.el-form-item__content) {
+    gap: 8px;
+  }
+
+  .filter-actions :deep(.el-button) {
+    flex: 1 1 28%;
+    margin-left: 0;
+  }
 }
 </style>

@@ -1,79 +1,27 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { ref, watch } from "vue";
 import { useRouter, useRoute } from "vue-router";
+import { useMediaQuery } from "@vueuse/core";
 import { ElMessageBox } from "element-plus";
+import { Expand } from "@element-plus/icons-vue";
 import { useAuthStore } from "@/stores/auth";
-import { menuItems, type MenuItem } from "@/config/menu";
-import { legacyBase } from "@/utils/request";
+import NavMenu from "@/components/NavMenu.vue";
 
 const auth = useAuthStore();
 const router = useRouter();
 const route = useRoute();
 
-function childVisible(c: MenuItem): boolean {
-  if (c.superuserOnly && !auth.isSuperuser) return false;
-  return !c.perm || auth.hasPerm(c.perm);
-}
+/** 手机端断点：与各页面媒体查询保持一致 */
+const isMobile = useMediaQuery("(max-width: 767px)");
+const drawerOpen = ref(false);
 
-function topVisible(item: MenuItem): boolean {
-  if (item.perm && !auth.hasPerm(item.perm)) return false;
-  if (item.children) return item.children.some(childVisible);
-  return true;
-}
-
-const visibleMenu = computed(() => menuItems.filter(topVisible));
-
-function menuIndex(item: MenuItem): string {
-  if (item.routeName) {
-    const qs = item.routeQuery
-      ? new URLSearchParams(item.routeQuery).toString()
-      : "";
-    return qs ? `${item.routeName}?${qs}` : item.routeName;
+// 路由变化后收起移动端抽屉（菜单自身也会 emit navigate）
+watch(
+  () => route.fullPath,
+  () => {
+    drawerOpen.value = false;
   }
-  if (item.legacyPath) return "legacy:" + item.legacyPath;
-  return item.title;
-}
-
-function onSelect(index: string) {
-  if (index.startsWith("legacy:")) {
-    window.open(legacyBase + index.slice("legacy:".length), "_blank");
-    return;
-  }
-  const [name, qs] = index.split("?");
-  router.push({
-    name,
-    query: qs ? Object.fromEntries(new URLSearchParams(qs)) : {},
-  });
-}
-
-const activeIndex = computed(() => {
-  const name = (route.name as string) || "";
-  if (!name) return "";
-
-  // 当前路由 + query，与菜单 index 采用同样的序列化方式
-  const qs = new URLSearchParams();
-  for (const [key, value] of Object.entries(route.query)) {
-    if (typeof value === "string") qs.append(key, value);
-  }
-  const full = qs.toString() ? `${name}?${qs.toString()}` : name;
-
-  const indices: string[] = [];
-  for (const item of visibleMenu.value) {
-    if (item.children) {
-      indices.push(...item.children.filter(childVisible).map(menuIndex));
-    } else {
-      indices.push(menuIndex(item));
-    }
-  }
-
-  if (indices.includes(full)) return full;
-  // 同一页面的子视图在页面内切换时 query 可能不同，回退到该路由的默认菜单项
-  return (
-    indices.find((i) => i === name) ??
-    indices.find((i) => i.startsWith(`${name}?`)) ??
-    name
-  );
-});
+);
 
 async function onLogout() {
   try {
@@ -96,7 +44,7 @@ function openUrl(url: string) {
 
 <template>
   <el-container class="layout">
-    <el-aside width="220px" class="layout-aside">
+    <el-aside v-if="!isMobile" width="220px" class="layout-aside">
       <div class="layout-brand">
         <svg class="brand-logo" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
           <defs>
@@ -120,38 +68,21 @@ function openUrl(url: string) {
         </svg>
         <span>DBShield</span>
       </div>
-      <el-menu
-        :default-active="activeIndex"
-        class="layout-menu"
-        @select="onSelect"
-      >
-        <template v-for="item in visibleMenu" :key="item.title">
-          <!-- 含子菜单 -->
-          <el-sub-menu v-if="item.children" :index="item.title">
-            <template #title>
-              <el-icon v-if="item.icon"><component :is="item.icon" /></el-icon>
-              <span>{{ item.title }}</span>
-            </template>
-            <el-menu-item
-              v-for="c in item.children.filter(childVisible)"
-              :key="c.title"
-              :index="menuIndex(c)"
-            >
-              {{ c.title }}
-            </el-menu-item>
-          </el-sub-menu>
-          <!-- 单项 -->
-          <el-menu-item v-else :index="menuIndex(item)">
-            <el-icon v-if="item.icon"><component :is="item.icon" /></el-icon>
-            <span>{{ item.title }}</span>
-          </el-menu-item>
-        </template>
-      </el-menu>
+      <NavMenu />
     </el-aside>
 
     <el-container>
       <el-header class="layout-header">
         <div class="header-left">
+          <span
+            v-if="isMobile"
+            class="header-action mobile-toggle"
+            role="button"
+            aria-label="打开菜单"
+            @click="drawerOpen = true"
+          >
+            <el-icon><Expand /></el-icon>
+          </span>
           <span class="page-title">{{ route.meta.title || "" }}</span>
         </div>
         <div class="header-right">
@@ -193,12 +124,49 @@ function openUrl(url: string) {
         <router-view />
       </el-main>
     </el-container>
+
+    <!-- 移动端导航抽屉：复用桌面侧栏的菜单组件 -->
+    <el-drawer
+      v-model="drawerOpen"
+      direction="ltr"
+      size="240px"
+      :with-header="false"
+      class="mobile-nav-drawer"
+    >
+      <div class="layout-aside drawer-aside">
+        <div class="layout-brand">
+          <svg class="brand-logo" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
+            <defs>
+              <linearGradient id="brandShieldGradMobile" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#60a5fa" />
+                <stop offset="1" stop-color="#2563eb" />
+              </linearGradient>
+            </defs>
+            <path
+              d="M12 2l8 3.2V11c0 5.1-3.4 9.7-8 11-4.6-1.3-8-5.9-8-11V5.2L12 2z"
+              fill="url(#brandShieldGradMobile)"
+            />
+            <path
+              d="M8.8 12.2l2.2 2.2 4.2-4.4"
+              stroke="#fff"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+            />
+          </svg>
+          <span>DBShield</span>
+        </div>
+        <NavMenu @navigate="drawerOpen = false" />
+      </div>
+    </el-drawer>
   </el-container>
 </template>
 
 <style scoped lang="scss">
 .layout {
   height: 100vh;
+  height: 100dvh;
 }
 
 .layout-aside {
@@ -232,6 +200,10 @@ function openUrl(url: string) {
   }
 }
 
+.drawer-aside {
+  height: 100%;
+}
+
 .layout-brand {
   height: 64px;
   display: flex;
@@ -251,47 +223,6 @@ function openUrl(url: string) {
   }
 }
 
-// 深色侧边栏菜单样式
-.layout-menu {
-  border-right: none;
-  background: transparent;
-  padding: 10px 10px 16px;
-
-  :deep(.el-menu-item),
-  :deep(.el-sub-menu__title) {
-    height: 42px;
-    line-height: 42px;
-    margin-bottom: 3px;
-    border-radius: 9px;
-    font-size: 13.5px;
-    color: var(--dbshield-nav-text);
-    transition: background var(--dbshield-transition),
-      color var(--dbshield-transition), box-shadow var(--dbshield-transition);
-  }
-  :deep(.el-menu-item:hover),
-  :deep(.el-sub-menu__title:hover) {
-    background: rgba(148, 163, 184, 0.12);
-    color: #fff;
-  }
-  :deep(.el-menu-item.is-active) {
-    background: linear-gradient(90deg, #2563eb 0%, #3b82f6 100%);
-    color: #fff;
-    font-weight: 600;
-    box-shadow: 0 6px 16px rgba(37, 99, 235, 0.32),
-      inset 0 0 0 1px rgba(147, 197, 253, 0.18);
-  }
-  :deep(.el-sub-menu .el-menu) {
-    background: transparent;
-  }
-  :deep(.el-sub-menu .el-menu-item) {
-    height: 38px;
-    line-height: 38px;
-    font-size: 13px;
-    margin-left: 2px;
-    margin-right: 2px;
-  }
-}
-
 .layout-header {
   position: relative;
   display: flex;
@@ -303,16 +234,28 @@ function openUrl(url: string) {
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .page-title {
   display: inline-flex;
   align-items: center;
   gap: 9px;
+  min-width: 0;
+  overflow: hidden;
   font-size: 15.5px;
   font-weight: 600;
   color: var(--el-text-color-primary);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 
   &::before {
     content: "";
+    flex: none;
     width: 4px;
     height: 15px;
     border-radius: 2px;
@@ -371,5 +314,29 @@ function openUrl(url: string) {
 .layout-main {
   background: var(--el-bg-color-page);
   padding: 20px 24px 24px;
+}
+
+// drawer 面板 teleport 到 body，内部 body 的内边距需用 :global 去掉
+:global(.mobile-nav-drawer .el-drawer__body) {
+  padding: 0;
+}
+
+@media (max-width: 767px) {
+  .layout-header {
+    height: 56px;
+    padding: 0 12px;
+  }
+
+  .layout-main {
+    padding: 12px;
+  }
+
+  .header-user {
+    padding: 0 8px;
+  }
+
+  .user-name {
+    display: none;
+  }
 }
 </style>

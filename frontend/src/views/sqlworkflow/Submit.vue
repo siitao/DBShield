@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, watch, onMounted, onBeforeUnmount } from "vue";
 import { useRouter } from "vue-router";
+import { useMediaQuery } from "@vueuse/core";
 import { ElMessage, ElMessageBox } from "element-plus";
 import {
   fetchResourceGroups,
@@ -17,6 +18,7 @@ import { useBinlogHandoffStore } from "@/stores/binlogHandoff";
 
 const router = useRouter();
 const handoff = useBinlogHandoffStore();
+const isMobile = useMediaQuery("(max-width: 767px)");
 
 const form = reactive({
   workflow_name: "",
@@ -423,7 +425,11 @@ onBeforeUnmount(() => {
         </div>
         <!-- 右：选项与按钮 -->
         <div class="pane-right">
-          <el-form :model="form" label-width="100px">
+          <el-form
+            :model="form"
+            :label-position="isMobile ? 'top' : 'right'"
+            :label-width="isMobile ? 'auto' : '100px'"
+          >
             <el-form-item label="工单名称" required>
               <el-input
                 v-model="form.workflow_name"
@@ -657,6 +663,30 @@ onBeforeUnmount(() => {
 
   .pane-right {
     min-width: 0;
+  }
+}
+
+@media (max-width: 767px) {
+  .pane-editor {
+    min-height: 320px;
+  }
+
+  .date-range {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .date-range .tilde {
+    display: none;
+  }
+
+  .submit-actions {
+    width: 100%;
+
+    :deep(.el-button) {
+      flex: 1 1 100%;
+      margin-left: 0;
+    }
   }
 }
 </style>

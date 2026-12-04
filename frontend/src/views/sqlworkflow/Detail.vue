@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
 import { useRoute } from "vue-router";
+import { useMediaQuery } from "@vueuse/core";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { ArrowRight, Download, View } from "@element-plus/icons-vue";
 import { useAuthStore } from "@/stores/auth";
@@ -25,6 +26,7 @@ import { fetchBackupSql, downloadRollback, oscControl, type OscProgressRow } fro
 
 const route = useRoute();
 const auth = useAuthStore();
+const isMobile = useMediaQuery("(max-width: 767px)");
 const workflowId = Number(route.params.id);
 
 const loading = ref(false);
@@ -530,7 +532,7 @@ onUnmounted(() => {
       <!-- 基本信息 -->
       <el-card shadow="never">
         <template #header>基本信息</template>
-        <el-descriptions :column="3" border>
+        <el-descriptions :column="isMobile ? 1 : 3" border>
           <el-descriptions-item label="发起人">
             {{ detail.workflow.engineer_display }}
           </el-descriptions-item>
@@ -823,5 +825,34 @@ onUnmounted(() => {
 .ai-hint {
   color: var(--el-text-color-secondary);
   font-size: 13px;
+}
+
+@media (max-width: 767px) {
+  .header-top {
+    flex-wrap: wrap;
+
+    .title {
+      flex-basis: 100%;
+      line-height: 1.4;
+      word-break: break-all;
+    }
+  }
+
+  .action-card {
+    top: 8px;
+
+    :deep(.el-card__body) > .el-button {
+      flex: 1 1 calc(50% - 4px);
+      margin-left: 0;
+    }
+
+    .action-sep {
+      display: none;
+    }
+  }
+
+  .osc-toolbar {
+    flex-wrap: wrap;
+  }
 }
 </style>

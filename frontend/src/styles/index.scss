@@ -51,6 +51,27 @@ h6 {
   outline-offset: 2px;
 }
 
+// 移动端：弹窗/提示不超出视口（页面里写死的 dialog width 由 max-width 兜底）
+@media (max-width: 767px) {
+  .el-card__body {
+    padding: 14px;
+  }
+
+  .el-dialog {
+    max-width: calc(100vw - 24px);
+    margin-top: 8vh;
+  }
+
+  .el-message-box {
+    max-width: calc(100vw - 24px);
+  }
+
+  .el-message {
+    min-width: 0;
+    max-width: calc(100vw - 24px);
+  }
+}
+
 // 细滚动条（WebKit）
 ::-webkit-scrollbar {
   width: 8px;
