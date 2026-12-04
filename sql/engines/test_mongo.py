@@ -1173,6 +1173,19 @@ class TestQueryCheck:
         )
         assert result["filtered_sql"].endswith(".explain()")
 
+    def test_query_check_leading_line_comment(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        sql = "// db.test.find({}).limit(10)\ndb.test.findOne({})"
+        result = mongo_engine.query_check(db_name="test_db", sql=sql)
+        assert result["bad_query"] is False
+        assert result["filtered_sql"] == "db.test.findOne({})"
+
+    def test_query_check_trailing_line_comment(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        sql = "db.test.find({}).limit(10)\n// db.test.findOne({})"
+        result = mongo_engine.query_check(db_name="test_db", sql=sql)
+        assert result["bad_query"] is False
+
 
 # ====================== query ======================
 

@@ -1456,7 +1456,8 @@ class MongoEngine(EngineBase):
         """提交查询前的检查"""
 
         sql = sql.strip()
-        sql = re.sub(r"^\s*//.*$", "", sql, flags=re.MULTILINE)
+        # 去掉整行 // 注释后必须重新 strip：否则前导空行会让下面的 ^db\. 正则失配
+        sql = re.sub(r"^\s*//.*$", "", sql, flags=re.MULTILINE).strip()
         if sql.startswith("explain"):
             sql = sql[7:] + ".explain()"
             sql = re.sub("[;\s]*.explain\(\)$", ".explain()", sql).strip()
