@@ -54,6 +54,30 @@ let completionData: AceCompletion[] = [];
 const langTools: any =
   (ace as any).require?.("ace/ext/language_tools") ?? null;
 
+// Mongo shell 用 // 注释，而 Ace 的 text 模式没有注释标记，Ctrl+/ 会无效。
+// 继承 text 定义一个仅补注释标记的轻量 mode（保持无 SQL 高亮），让它支持 Ctrl+/。
+const MONGO_MODE = "ace/mode/mongo_shell";
+const aceDefine = (ace as any).define;
+if (typeof aceDefine === "function" && !(ace as any).$mongoShellModeDefined) {
+  aceDefine(
+    MONGO_MODE,
+    ["require", "exports", "module", "ace/lib/oop", "ace/mode/text"],
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (require: any, exports: any) => {
+      const oop = require("ace/lib/oop");
+      const TextMode = require("ace/mode/text").Mode;
+      const MongoShellMode = function (this: any) {
+        TextMode.call(this);
+        this.lineCommentStart = "//";
+        this.blockComment = { start: "/*", end: "*/" };
+      };
+      oop.inherits(MongoShellMode, TextMode);
+      exports.Mode = MongoShellMode;
+    }
+  );
+  (ace as any).$mongoShellModeDefined = true;
+}
+
 // db_type → ace mode（对齐旧版 ace-init.js:167-210）
 const modeMap: Record<string, string> = {
   mysql: "ace/mode/mysql",
@@ -61,7 +85,7 @@ const modeMap: Record<string, string> = {
   pgsql: "ace/mode/pgsql",
   mssql: "ace/mode/sqlserver",
   oracle: "ace/mode/sql",
-  mongo: "ace/mode/text",
+  mongo: MONGO_MODE,
   redis: "ace/mode/text",
 };
 
