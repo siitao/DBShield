@@ -238,12 +238,15 @@ export interface OscProgressRow {
   [key: string]: unknown;
 }
 
-/** OSC 控制（POST /inception/osc_control/，command get/pause/resume/kill） */
+/** OSC 控制（POST /inception/osc_control/，command get/pause/resume/kill）
+ *
+ * get 传空 sqlsha1 时返回执行中工单匹配到的 OSC 任务及 sqlsha1。
+ */
 export async function oscControl(
   workflowId: number,
   sqlsha1: string,
   command: "get" | "pause" | "resume" | "kill"
-): Promise<{ rows: OscProgressRow[]; msg: string | null }> {
+): Promise<{ rows: OscProgressRow[]; msg: string | null; sqlsha1: string }> {
   const form = new URLSearchParams();
   form.append("workflow_id", String(workflowId));
   form.append("sqlsha1", sqlsha1);
@@ -252,10 +255,15 @@ export async function oscControl(
     total: number;
     rows: OscProgressRow[];
     msg: string | null;
+    sqlsha1?: string;
   }>("/api/v1/sqlworkflow/osc_control/", form, {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
   });
-  return { rows: data.rows || [], msg: data.msg || null };
+  return {
+    rows: data.rows || [],
+    msg: data.msg || null,
+    sqlsha1: data.sqlsha1 || "",
+  };
 }
 
 /** SQL 检测结果（ExecuteCheckResultSerializer） */

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
 import { useRoute } from "vue-router";
 import { useMediaQuery } from "@vueuse/core";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { ArrowRight, Download, View } from "@element-plus/icons-vue";
+import { ArrowRight, Download, View, TrendCharts } from "@element-plus/icons-vue";
 import { useAuthStore } from "@/stores/auth";
 import { fetchUserInstances } from "@/api/group";
 import {
@@ -136,6 +136,10 @@ const isFinished = computed(
     )
 );
 
+const isExecuting = computed(
+  () => detail.value?.workflow.status === "workflow_executing"
+);
+
 const reviewRows = computed<ReviewRow[]>(() => {
   if (!detail.value) return [];
   const field = isFinished.value
@@ -238,14 +242,31 @@ const oscVisible = ref(false);
 const oscRows = ref<OscProgressRow[]>([]);
 const oscLoading = ref(false);
 const oscSqlsha1 = ref("");
+const oscMsg = ref("");
+const oscFinished = ref(false);
 let oscTimer: number | null = null;
 
 async function loadOsc() {
-  if (!oscSqlsha1.value) return;
   oscLoading.value = true;
   try {
-    const { rows } = await oscControl(workflowId, oscSqlsha1.value, "get");
+    const { rows, msg, sqlsha1 } = await oscControl(
+      workflowId,
+      oscSqlsha1.value,
+      "get"
+    );
     oscRows.value = rows;
+    oscMsg.value = msg || "";
+    if (rows.length) {
+      if (sqlsha1) oscSqlsha1.value = sqlsha1;
+    } else {
+      // 任务已结束或尚未开始：清空 sqlsha1，下一轮用 processlist 重新匹配
+      oscSqlsha1.value = "";
+    }
+    // 工单已结束则停止轮询，保留最后一次进度
+    if (!isExecuting.value) {
+      oscFinished.value = true;
+      stopOscTimer();
+    }
   } catch {
     // 拦截器已提示
   } finally {
@@ -253,28 +274,43 @@ async function loadOsc() {
   }
 }
 
-function openOsc(row: ReviewRow) {
-  oscSqlsha1.value = String(row.sqlsha1 || "");
+function openOscProgress() {
+  oscSqlsha1.value = "";
   oscRows.value = [];
+  oscMsg.value = "";
+  oscFinished.value = false;
   oscVisible.value = true;
   loadOsc();
-  // 轮询刷新进度（10s）
-  oscTimer = window.setInterval(loadOsc, 10000);
+  // 执行中每 5s 刷新一次
+  stopOscTimer();
+  oscTimer = window.setInterval(loadOsc, 5000);
 }
 
-function closeOsc() {
-  oscVisible.value = false;
+function stopOscTimer() {
   if (oscTimer) {
     clearInterval(oscTimer);
     oscTimer = null;
   }
 }
 
+function closeOsc() {
+  oscVisible.value = false;
+  stopOscTimer();
+}
+
 async function onOscControl(command: "pause" | "resume" | "kill") {
+  if (!oscSqlsha1.value) {
+    ElMessage.warning("尚未匹配到正在执行的 OSC 任务");
+    return;
+  }
+  if (!isExecuting.value) {
+    ElMessage.warning("工单已不在执行中，无法控制 OSC");
+    return;
+  }
   if (command === "kill") {
     try {
       await ElMessageBox.confirm(
-        "确认立即终止？终止后需要手动清理触发器以及相关中间表！",
+        "确认立即终止？终止后需要手动清理 gh-ost/pt-osc 的中间表！",
         "终止 OSC",
         { type: "warning" }
       );
@@ -290,6 +326,17 @@ async function onOscControl(command: "pause" | "resume" | "kill") {
     // 拦截器已提示
   }
 }
+
+// 工单执行结束后停止 OSC 轮询（保留最后一次进度）
+watch(
+  () => detail.value?.workflow.status,
+  (st) => {
+    if (oscVisible.value && st !== "workflow_executing") {
+      oscFinished.value = true;
+      stopOscTimer();
+    }
+  }
+);
 
 async function onPass() {
   try {
@@ -465,6 +512,15 @@ onUnmounted(() => {
         >
           已手工完成
         </el-button>
+        <el-button
+          v-if="isExecuting"
+          type="primary"
+          plain
+          :icon="TrendCharts"
+          @click="openOscProgress"
+        >
+          OSC 进度
+        </el-button>
         <el-button v-if="detail.is_can_timingtask" @click="openTiming">
           定时执行
         </el-button>
@@ -608,8 +664,6 @@ onUnmounted(() => {
             <SqlReviewTable
               :rows="reviewRows"
               :phase="isFinished ? 'execute' : 'review'"
-              :osc-workflow-id="isFinished ? workflowId : undefined"
-              @osc="openOsc"
             />
             <div v-if="detail.last_operation_info" class="last-op">
               最后操作：{{ detail.last_operation_info }}
@@ -674,12 +728,28 @@ onUnmounted(() => {
       <template #header-extra>
         <el-button size="small" @click="loadOsc">刷新</el-button>
       </template>
-      <div class="osc-toolbar">
+      <div v-if="isExecuting && oscSqlsha1" class="osc-toolbar">
         <el-button type="warning" size="small" @click="onOscControl('pause')">暂停</el-button>
         <el-button type="success" size="small" @click="onOscControl('resume')">恢复</el-button>
         <el-button type="danger" size="small" @click="onOscControl('kill')">终止</el-button>
       </div>
-      <el-table v-loading="oscLoading" :data="oscRows" stripe border max-height="420">
+      <div v-else class="osc-hint">
+        {{
+          oscFinished
+            ? "工单已执行结束，控制操作已不可用，以下为最后一次进度。"
+            : "正在匹配当前工单的 OSC 任务，匹配到后可暂停/恢复/终止。"
+        }}
+      </div>
+      <div v-if="oscMsg" class="osc-hint">{{ oscMsg }}</div>
+      <div v-if="oscSqlsha1" class="osc-hint">SQLSHA1：{{ oscSqlsha1 }}</div>
+      <el-table
+        v-loading="oscLoading"
+        :data="oscRows"
+        stripe
+        border
+        max-height="420"
+        empty-text="暂无正在执行的 OSC 任务"
+      >
         <el-table-column label="库" prop="DBNAME" width="120" />
         <el-table-column label="表" prop="TABLENAME" width="140" />
         <el-table-column label="进度" prop="PERCENT" width="90" />
@@ -727,6 +797,13 @@ onUnmounted(() => {
   display: flex;
   gap: 8px;
   margin-bottom: 12px;
+}
+
+.osc-hint {
+  margin-bottom: 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  word-break: break-all;
 }
 
 .header-top {

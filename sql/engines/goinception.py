@@ -89,7 +89,9 @@ class GoInceptionEngine(EngineBase):
         check_result = ReviewSet(full_sql=sql)
         # inception 校验
         check_result.rows = []
-        variables, set_session_sql = get_session_variables(instance)
+        variables, set_session_sql = get_session_variables(
+            instance, conn_info=(host, port, user, password)
+        )
         # 获取real_row_count参数选项
         real_row_count = SysConfig().get("real_row_count", False)
         real_row_count_option = "--real_row_count=true;" if real_row_count else ""
@@ -134,7 +136,9 @@ class GoInceptionEngine(EngineBase):
             str_backup = "--backup=0"
 
         # 提交inception执行
-        variables, set_session_sql = get_session_variables(instance)
+        variables, set_session_sql = get_session_variables(
+            instance, conn_info=(host, port, user, password)
+        )
         conn_header = self._conn_header(
             host,
             port,
@@ -320,11 +324,22 @@ class GoInceptionEngine(EngineBase):
         return self.query(sql=sql)
 
     def osc_control(self, **kwargs):
-        """控制osc执行，获取进度、终止、暂停、恢复等"""
-        sqlsha1 = self.escape_string(kwargs.get("sqlsha1", ""))
+        """控制osc执行，获取进度、终止、暂停、恢复等
+
+        get 不传 sqlsha1 时返回全部执行中的 OSC 任务（processlist），
+        供执行中的工单按库/表/SQL 匹配自己的任务并获取 sqlsha1。
+        """
+        sqlsha1 = self.escape_string(kwargs.get("sqlsha1", "") or "")
         command = self.escape_string(kwargs.get("command", ""))
         if command == "get":
-            sql = f"inception get osc_percent '{sqlsha1}';"
+            if sqlsha1:
+                sql = f"inception get osc_percent '{sqlsha1}';"
+            else:
+                sql = "inception get osc processlist;"
+        elif not sqlsha1:
+            result = ResultSet(full_sql="")
+            result.error = "缺少 sqlsha1"
+            return result
         else:
             sql = f"inception {command} osc '{sqlsha1}';"
         return self.query(sql=sql)
@@ -388,8 +403,42 @@ class DictTree(dict):
         return fit
 
 
-def get_session_variables(instance):
-    """按照目标实例动态设置goInception的会话参数，可用于按照业务组自定义审核规则等场景"""
+def get_mysql_server_port(host, port, user, password):
+    """探测目标 MySQL 服务端实际监听的端口。
+
+    端口映射(NAT/Docker)、SSH 隧道或中间代理场景下，Archery 连接使用的端口
+    与 MySQL 上报的 @@global.port 可能不一致。gh-ost 启动时会校验两者，
+    不一致直接报 Unexpected database port reported，因此需要提前识别。
+    探测失败返回 None，不影响正常审核/执行流程。
+    """
+    conn = None
+    try:
+        conn = MySQLdb.connect(
+            host=host,
+            port=int(port),
+            user=user,
+            passwd=password,
+            connect_timeout=3,
+            read_timeout=3,
+        )
+        cursor = conn.cursor()
+        cursor.execute("select @@global.port")
+        row = cursor.fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+    except Exception as e:
+        logger.debug(f"探测实例 {host}:{port} 服务端端口失败：{e}")
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_session_variables(instance, conn_info=None):
+    """按照目标实例动态设置goInception的会话参数，可用于按照业务组自定义审核规则等场景
+
+    conn_info: goInception 实际连接目标实例使用的 (host, port, user, password)，
+    用于识别端口映射/隧道场景并启用 gh-ost 兼容开关。
+    """
     variables = {}
     set_session_sql = ""
     if AliyunRdsConfig.objects.filter(instance=instance, is_enable=True).exists():
@@ -400,6 +449,14 @@ def get_session_variables(instance):
                 "ghost_assume_rbr": "true",
             }
         )
+    elif conn_info and getattr(instance, "db_type", "") == "mysql":
+        host, port, user, password = conn_info
+        server_port = get_mysql_server_port(host, port, user, password)
+        if server_port is not None and int(port) != server_port:
+            # 连接端口与服务端上报端口不一致时，gh-ost 的端口校验会直接失败。
+            # ghost_aliyun_rds 会让 goInception/gh-ost 跳过端口校验和实例身份探测，
+            # 这里复用该开关兼容端口映射、NAT、SSH 隧道等部署方式。
+            variables["ghost_aliyun_rds"] = "on"
     # 转换成SQL语句
     for k, v in variables.items():
         set_session_sql += f"inception set session {k} = '{v}';\n"
