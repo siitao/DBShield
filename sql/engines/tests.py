@@ -10,7 +10,11 @@ from django.test import TestCase
 
 from common.config import SysConfig
 from sql.engines import EngineBase
-from sql.engines.goinception import GoInceptionEngine
+from sql.engines.goinception import (
+    GoInceptionEngine,
+    get_mysql_server_port,
+    get_session_variables,
+)
 from sql.engines.models import ResultSet, ReviewSet, ReviewResult
 from sql.engines.redis import RedisEngine
 from sql.engines.pgsql import PgSQLEngine
@@ -1161,8 +1165,9 @@ class TestGoInception(TestCase):
         new_engine.get_connection()
         _connect.assert_called_once()
 
+    @patch("sql.engines.goinception.get_mysql_server_port", return_value=None)
     @patch("sql.engines.goinception.GoInceptionEngine.query")
-    def test_execute_check_normal_sql(self, _query):
+    def test_execute_check_normal_sql(self, _query, _server_port):
         sql = "update user set id=100"
         row = [
             1,
@@ -1183,8 +1188,9 @@ class TestGoInception(TestCase):
         check_result = new_engine.execute_check(instance=self.ins, db_name=0, sql=sql)
         self.assertIsInstance(check_result, ReviewSet)
 
+    @patch("sql.engines.goinception.get_mysql_server_port", return_value=None)
     @patch("sql.engines.goinception.GoInceptionEngine.query")
-    def test_execute_exception(self, _query):
+    def test_execute_exception(self, _query, _server_port):
         sql = "update user set id=100"
         row = [
             1,
@@ -1221,8 +1227,9 @@ class TestGoInception(TestCase):
         execute_result = new_engine.execute(workflow=self.wf)
         self.assertIsInstance(execute_result, ReviewSet)
 
+    @patch("sql.engines.goinception.get_mysql_server_port", return_value=None)
     @patch("sql.engines.goinception.GoInceptionEngine.query")
-    def test_execute_finish(self, _query):
+    def test_execute_finish(self, _query, _server_port):
         sql = "update user set id=100"
         row = [
             1,
@@ -1288,6 +1295,20 @@ class TestGoInception(TestCase):
         _query.assert_called_once_with(sql=sql)
 
     @patch("sql.engines.goinception.GoInceptionEngine.query")
+    def test_osc_processlist_without_sqlsha1(self, _query):
+        """get 不传 sqlsha1 时查询全部执行中的 OSC 任务"""
+        new_engine = GoInceptionEngine()
+        sql = "inception get osc processlist;"
+        _query.return_value = ResultSet(full_sql=sql, rows=[], column_list=[])
+        new_engine.osc_control(sqlsha1="", command="get")
+        _query.assert_called_once_with(sql=sql)
+
+    def test_osc_control_without_sqlsha1(self):
+        """pause/resume/kill 缺少 sqlsha1 时直接报错，不访问 goInception"""
+        result = GoInceptionEngine().osc_control(sqlsha1="", command="pause")
+        self.assertEqual(result.error, "缺少 sqlsha1")
+
+    @patch("sql.engines.goinception.GoInceptionEngine.query")
     def test_osc_pause(self, _query):
         new_engine = GoInceptionEngine()
         command = "pause"
@@ -1336,6 +1357,61 @@ class TestGoInception(TestCase):
         new_engine = GoInceptionEngine(instance=self.ins)
         new_engine.set_variable("inception_osc_on", "on")
         _query.assert_called_once_with(sql="inception set inception_osc_on=on;")
+
+
+class TestGoInceptionSessionVariables(TestCase):
+    """端口映射/隧道场景下 gh-ost 端口校验的会话参数处理"""
+
+    def setUp(self):
+        self.ins = Instance.objects.create(
+            instance_name="mapped_ins",
+            type="master",
+            db_type="mysql",
+            host="some_host",
+            port=13306,
+            user="ins_user",
+            password="some_str",
+        )
+        self.conn_info = ("some_host", 13306, "ins_user", "some_str")
+
+    @patch("sql.engines.goinception.get_mysql_server_port", return_value=3306)
+    def test_port_mismatch_enable_ghost_aliyun_rds(self, _server_port):
+        variables, set_session_sql = get_session_variables(
+            self.ins, conn_info=self.conn_info
+        )
+        self.assertEqual(variables.get("ghost_aliyun_rds"), "on")
+        self.assertIn("inception set session ghost_aliyun_rds = 'on';", set_session_sql)
+
+    @patch("sql.engines.goinception.get_mysql_server_port", return_value=13306)
+    def test_port_match_disable_ghost_aliyun_rds(self, _server_port):
+        variables, set_session_sql = get_session_variables(
+            self.ins, conn_info=self.conn_info
+        )
+        self.assertNotIn("ghost_aliyun_rds", variables)
+        self.assertEqual(set_session_sql, "")
+
+    @patch("sql.engines.goinception.get_mysql_server_port", return_value=None)
+    def test_probe_failure_keep_default(self, _server_port):
+        variables, _set_session_sql = get_session_variables(
+            self.ins, conn_info=self.conn_info
+        )
+        self.assertNotIn("ghost_aliyun_rds", variables)
+
+    @patch("sql.engines.goinception.get_mysql_server_port")
+    def test_without_conn_info_skip_probe(self, _server_port):
+        variables, _set_session_sql = get_session_variables(self.ins)
+        _server_port.assert_not_called()
+        self.assertNotIn("ghost_aliyun_rds", variables)
+
+    @patch("sql.engines.goinception.MySQLdb.connect")
+    def test_get_mysql_server_port(self, _connect):
+        _connect.return_value.cursor.return_value.fetchone.return_value = (3306,)
+        self.assertEqual(get_mysql_server_port("some_host", 13306, "u", "p"), 3306)
+        _connect.return_value.close.assert_called_once()
+
+    @patch("sql.engines.goinception.MySQLdb.connect", side_effect=Exception("boom"))
+    def test_get_mysql_server_port_failure(self, _connect):
+        self.assertIsNone(get_mysql_server_port("some_host", 13306, "u", "p"))
 
 
 class MongoTest(TestCase):

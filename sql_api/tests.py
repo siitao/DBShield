@@ -703,6 +703,266 @@ class TestWorkflow(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_200_OK)
         self.assertEqual(r.json()["count"], 1)
 
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control(self, _get_engine):
+        """OSC 控制统一走引擎 osc_control 入口"""
+        _get_engine.return_value.osc_control.return_value = ResultSet(
+            rows=[("some_db", "some_table", "abc", "30", "00:00:10", "")],
+            column_list=[
+                "DBNAME",
+                "TABLENAME",
+                "SQLSHA1",
+                "PERCENT",
+                "REMAINTIME",
+                "INFOMATION",
+            ],
+        )
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "abc", "command": "get"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 0)
+        self.assertEqual(r.json()["rows"][0]["PERCENT"], "30")
+        _get_engine.return_value.osc_control.assert_called_once_with(
+            sqlsha1="abc", command="get"
+        )
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control_unknown_command(self, _get_engine):
+        """未知 command 直接拒绝，不调用引擎"""
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "abc", "command": "boom"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 1)
+        _get_engine.return_value.osc_control.assert_not_called()
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control_engine_error(self, _get_engine):
+        """引擎抛异常时返回错误信息而不是 500"""
+        self.wf1.status = "workflow_executing"
+        self.wf1.save(update_fields=["status"])
+        _get_engine.return_value.osc_control.side_effect = RuntimeError("conn refused")
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "abc", "command": "pause"},
+            format="json",
+        )
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.json()["status"], 1)
+        self.assertIn("conn refused", r.json()["msg"])
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_processlist_match_workflow(self, _get_engine):
+        """执行中未传 sqlsha1 时按库/表/SQL 匹配当前工单的 OSC 任务"""
+        self.wf1.status = "workflow_executing"
+        self.wf1.save(update_fields=["status"])
+        self.wfc1.sql_content = "ALTER TABLE some_table DROP COLUMN `c`"
+        self.wfc1.save(update_fields=["sql_content"])
+        _get_engine.return_value.osc_control.return_value = ResultSet(
+            rows=[
+                (
+                    "some_db",
+                    "some_table",
+                    "ALTER TABLE some_table DROP COLUMN `c`",
+                    "*abc",
+                    "30",
+                    "00:01:00",
+                    "Copy: 30/100",
+                ),
+                (
+                    "other_db",
+                    "other_table",
+                    "ALTER TABLE other_table DROP COLUMN x",
+                    "*def",
+                    "10",
+                    "00:02:00",
+                    "Copy: 10/100",
+                ),
+            ],
+            column_list=[
+                "DBNAME",
+                "TABLENAME",
+                "COMMAND",
+                "SQLSHA1",
+                "PERCENT",
+                "REMAINTIME",
+                "INFOMATION",
+            ],
+        )
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "", "command": "get"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 0)
+        self.assertEqual(len(r.json()["rows"]), 1)
+        self.assertEqual(r.json()["rows"][0]["SQLSHA1"], "*abc")
+        self.assertEqual(r.json()["sqlsha1"], "*abc")
+        _get_engine.return_value.osc_control.assert_called_once_with(
+            sqlsha1="", command="get"
+        )
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_processlist_no_match(self, _get_engine):
+        """processlist 没有匹配任务时返回空列表而不是报错"""
+        self.wf1.status = "workflow_executing"
+        self.wf1.save(update_fields=["status"])
+        self.wfc1.sql_content = "ALTER TABLE some_table DROP COLUMN `c`"
+        self.wfc1.save(update_fields=["sql_content"])
+        _get_engine.return_value.osc_control.return_value = ResultSet(
+            rows=[
+                (
+                    "other_db",
+                    "other_table",
+                    "ALTER TABLE other_table DROP COLUMN x",
+                    "*def",
+                    "10",
+                    "00:02:00",
+                    "Copy: 10/100",
+                )
+            ],
+            column_list=[
+                "DBNAME",
+                "TABLENAME",
+                "COMMAND",
+                "SQLSHA1",
+                "PERCENT",
+                "REMAINTIME",
+                "INFOMATION",
+            ],
+        )
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "", "command": "get"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 0)
+        self.assertEqual(r.json()["rows"], [])
+        self.assertEqual(r.json()["sqlsha1"], "")
+        self.assertIn("暂无", r.json()["msg"])
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_processlist_not_executing(self, _get_engine):
+        """非执行中工单直接返回空，不访问 goInception"""
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "", "command": "get"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 0)
+        self.assertEqual(r.json()["rows"], [])
+        _get_engine.assert_not_called()
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control_requires_executing(self, _get_engine):
+        """暂停/恢复/终止只允许执行中的工单"""
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "abc", "command": "pause"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 1)
+        self.assertIn("不是执行中", r.json()["msg"])
+        _get_engine.assert_not_called()
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control_requires_sqlsha1(self, _get_engine):
+        """暂停/恢复/终止必须显式传 sqlsha1"""
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "", "command": "kill"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 1)
+        self.assertIn("缺少 sqlsha1", r.json()["msg"])
+        _get_engine.assert_not_called()
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control_rejects_foreign_sqlsha1(self, _get_engine):
+        """不能用其他工单/任务的 sqlsha1 控制当前工单"""
+        self.wf1.status = "workflow_executing"
+        self.wf1.save(update_fields=["status"])
+        self.wfc1.sql_content = "ALTER TABLE some_table DROP COLUMN `c`"
+        self.wfc1.save(update_fields=["sql_content"])
+        _get_engine.return_value.osc_control.return_value = ResultSet(
+            rows=[
+                (
+                    "some_db",
+                    "some_table",
+                    "ALTER TABLE some_table DROP COLUMN `c`",
+                    "*mine",
+                    "30",
+                    "00:01:00",
+                    "Copy: 30/100",
+                )
+            ],
+            column_list=[
+                "DBNAME",
+                "TABLENAME",
+                "COMMAND",
+                "SQLSHA1",
+                "PERCENT",
+                "REMAINTIME",
+                "INFOMATION",
+            ],
+        )
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "*other", "command": "pause"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 1)
+        self.assertIn("不属于当前工单", r.json()["msg"])
+        self.assertEqual(_get_engine.return_value.osc_control.call_count, 1)
+
+    @patch("sql_api.api_misc.get_engine")
+    def test_osc_control_owned_sqlsha1(self, _get_engine):
+        """匹配到当前工单的 sqlsha1 后才下发控制命令"""
+        self.wf1.status = "workflow_executing"
+        self.wf1.save(update_fields=["status"])
+        self.wfc1.sql_content = "ALTER TABLE some_table DROP COLUMN `c`"
+        self.wfc1.save(update_fields=["sql_content"])
+        list_result = ResultSet(
+            rows=[
+                (
+                    "some_db",
+                    "some_table",
+                    "ALTER TABLE some_table DROP COLUMN `c`",
+                    "*mine",
+                    "30",
+                    "00:01:00",
+                    "Copy: 30/100",
+                )
+            ],
+            column_list=[
+                "DBNAME",
+                "TABLENAME",
+                "COMMAND",
+                "SQLSHA1",
+                "PERCENT",
+                "REMAINTIME",
+                "INFOMATION",
+            ],
+        )
+        control_result = ResultSet(rows=[], column_list=[])
+        _get_engine.return_value.osc_control.side_effect = [
+            list_result,
+            control_result,
+        ]
+        r = self.client.post(
+            "/api/v1/sqlworkflow/osc_control/",
+            {"workflow_id": self.wf1.id, "sqlsha1": "*mine", "command": "resume"},
+            format="json",
+        )
+        self.assertEqual(r.json()["status"], 0)
+        calls = _get_engine.return_value.osc_control.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs, {"sqlsha1": "", "command": "get"})
+        self.assertEqual(calls[1].kwargs, {"sqlsha1": "*mine", "command": "resume"})
+
     def test_check_param_is_None(self):
         """测试工单检测，参数内容为空"""
         json_data = {

@@ -44,6 +44,8 @@ import time
 import traceback
 from pathlib import Path
 
+import sqlparse
+
 from django.conf import settings
 from django.db.models import Q, Value as V, F
 from django.db.models.functions import Concat
@@ -1322,49 +1324,159 @@ class BackupSqlView(APIView):
         return JsonResponse({"status": 0, "msg": "ok", "rows": rows})
 
 
+_OSC_WS_RE = re.compile(r"\s+")
+_ALTER_TABLE_RE = re.compile(
+    r"^\s*alter\s+table\s+(?:(?:`[^`]+`|[A-Za-z0-9_$]+)\s*\.\s*)?"
+    r"(?:`([^`]+)`|([A-Za-z0-9_$]+))",
+    re.IGNORECASE,
+)
+
+
+def _normalize_osc_sql(sql):
+    """归一化 SQL 文本，用于把 goInception COMMAND 和工单语句对上。"""
+    return _OSC_WS_RE.sub(" ", str(sql or "").strip()).strip().rstrip(";").lower()
+
+
+def _osc_match_info(sql):
+    """返回 (归一化 SQL, ALTER TABLE 目标表名小写)。"""
+    text = sqlparse.format(str(sql or ""), strip_comments=True).strip()
+    normalized = _normalize_osc_sql(text)
+    match = _ALTER_TABLE_RE.match(text)
+    table = (match.group(1) or match.group(2) or "").lower() if match else ""
+    return normalized, table
+
+
+def _match_workflow_osc_rows(rows, workflow):
+    """从 goInception processlist 中匹配当前工单的 OSC 任务。
+
+    执行中的工单还没有 execute_result，拿不到 sqlsha1，只能按
+    库名 + SQL 文本 / 目标表匹配；同一工单的多个语句串行执行，
+    正常情况下同一时刻只会命中一个任务。
+    """
+    content_obj = getattr(workflow, "sqlworkflowcontent", None)
+    content = getattr(content_obj, "sql_content", "") or ""
+    candidates = [
+        _osc_match_info(statement)
+        for statement in sqlparse.split(content)
+        if statement.strip()
+    ]
+    normalized_sqls = {sql for sql, _ in candidates if sql}
+    table_names = {table for _, table in candidates if table}
+    db_name = (workflow.db_name or "").strip().lower()
+
+    matched = []
+    for row in rows:
+        row_db = str(row.get("DBNAME") or "").strip().lower()
+        if db_name and row_db and row_db != db_name:
+            continue
+        command = str(row.get("COMMAND") or "")
+        if _normalize_osc_sql(command) in normalized_sqls:
+            matched.append(row)
+            continue
+        table = str(row.get("TABLENAME") or "").strip().lower()
+        if table and table in table_names:
+            matched.append(row)
+    return matched
+
+
 class OscControlView(APIView):
     permission_classes = [IsAuthenticated, SqlWorkflowPermission]
 
     def post(self, request):
         workflow_id = request.data.get("workflow_id")
-        sqlsha1 = request.data.get("sqlsha1")
-        command = request.data.get("command")
+        sqlsha1 = str(request.data.get("sqlsha1") or "").strip()
+        command = str(request.data.get("command") or "").strip().lower()
 
         try:
             workflow = SqlWorkflow.objects.get(id=workflow_id)
         except SqlWorkflow.DoesNotExist:
             return JsonResponse({"status": 1, "msg": "工单不存在"})
 
-        # OSC pause/resume/kill 属执行控制。执行期工单状态为 workflow_executing，
-        # can_execute 只判断“待执行”状态会永远拒绝；改为校验执行权限 + 工单可见性。
-        has_execute_perm = (
-            request.user.is_superuser
-            or request.user.has_perm("sql.sql_execute")
-            or request.user.has_perm("sql.sql_execute_for_resource_group")
-        )
-        if not has_execute_perm or not can_view(request.user, workflow_id):
-            return JsonResponse({"status": 1, "msg": "你无权控制该工单的 OSC 进度"})
+        if command not in ("get", "pause", "resume", "kill"):
+            return JsonResponse({"status": 1, "msg": f"未知 command: {command}"})
+        if not can_view(request.user, workflow_id):
+            return JsonResponse({"status": 1, "msg": "你无权查看该工单的 OSC 进度"})
+
+        # 进度查询只读，有工单可见权限即可；pause/resume/kill 属执行控制。
+        # 执行期工单状态为 workflow_executing，can_execute 只判断“待执行”状态会
+        # 永远拒绝，因此这里单独校验执行权限。
+        if command != "get":
+            has_execute_perm = (
+                request.user.is_superuser
+                or request.user.has_perm("sql.sql_execute")
+                or request.user.has_perm("sql.sql_execute_for_resource_group")
+            )
+            if not has_execute_perm:
+                return JsonResponse({"status": 1, "msg": "你无权控制该工单的 OSC"})
+
+        # 非 get 是执行控制，只允许执行中的工单；完成后 OSC 进程已不存在，
+        # 继续下发 pause/resume/kill 既无效也容易让用户误以为受控。
+        if command != "get":
+            if not sqlsha1:
+                return JsonResponse({"status": 1, "msg": "缺少 sqlsha1"})
+            if workflow.status != "workflow_executing":
+                return JsonResponse(
+                    {"status": 1, "msg": "工单当前不是执行中，无法控制 OSC"}
+                )
+
+        # get 且未传 sqlsha1：执行中按工单匹配 processlist；结束后直接返回空
+        if command == "get" and not sqlsha1 and workflow.status != "workflow_executing":
+            return JsonResponse(
+                {
+                    "status": 0,
+                    "msg": "工单当前不是执行中",
+                    "rows": [],
+                    "total": 0,
+                    "sqlsha1": "",
+                }
+            )
 
         engine = get_engine(instance=workflow.instance)
-        if command == "get":
-            osc_result = engine.get_osc_progress(sqlsha1=sqlsha1)
-        elif command == "pause":
-            osc_result = engine.pause_osc(sqlsha1=sqlsha1)
-        elif command == "resume":
-            osc_result = engine.resume_osc(sqlsha1=sqlsha1)
-        elif command == "kill":
-            osc_result = engine.kill_osc(sqlsha1=sqlsha1)
-        else:
-            return JsonResponse({"status": 1, "msg": f"未知 command: {command}"})
+        osc_control = getattr(engine, "osc_control", None)
+        if not callable(osc_control):
+            return JsonResponse({"status": 1, "msg": "当前实例类型不支持 OSC 控制"})
+        try:
+            if command != "get":
+                # 校验 sqlsha1 属于当前工单，避免拿其他工单的 sqlsha1 越权控制
+                owner_result = osc_control(sqlsha1="", command="get")
+                if owner_result.error:
+                    return JsonResponse({"status": 1, "msg": owner_result.error})
+                owner_rows = _match_workflow_osc_rows(owner_result.to_dict(), workflow)
+                owner_sqlsha1s = {str(row.get("SQLSHA1") or "") for row in owner_rows}
+                if sqlsha1 not in owner_sqlsha1s:
+                    return JsonResponse(
+                        {"status": 1, "msg": "该 OSC 任务不属于当前工单或已结束"}
+                    )
+            # 引擎统一入口：get → osc_percent/processlist，其余 → inception {command} osc
+            osc_result = osc_control(sqlsha1=sqlsha1, command=command)
+        except Exception as e:
+            logger.warning(f"OSC 控制失败: {traceback.format_exc()}")
+            return JsonResponse({"status": 1, "msg": f"OSC 控制失败：{e}"})
 
         if osc_result.error:
             return JsonResponse({"status": 1, "msg": osc_result.error})
+        rows = osc_result.to_dict()
+
+        if command == "get" and not sqlsha1:
+            rows = _match_workflow_osc_rows(rows, workflow)
+            resolved_sqlsha1 = str(rows[0].get("SQLSHA1") or "") if rows else ""
+            return JsonResponse(
+                {
+                    "status": 0,
+                    "msg": "" if rows else "暂无正在执行的 OSC 任务",
+                    "rows": rows,
+                    "total": len(rows),
+                    "sqlsha1": resolved_sqlsha1,
+                }
+            )
+
         return JsonResponse(
             {
                 "status": 0,
                 "msg": "",
-                "rows": osc_result.to_dict(),
-                "total": len(osc_result.to_dict()),
+                "rows": rows,
+                "total": len(rows),
+                "sqlsha1": sqlsha1,
             }
         )
 
