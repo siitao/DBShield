@@ -109,6 +109,12 @@ function levelText(lvl: unknown): string {
   return n === 0 ? "正常" : n === 1 ? "警告" : n === 2 ? "错误" : String(lvl);
 }
 
+/** 执行耗时补单位：goInception 返回秒的数字字符串，其他引擎返回秒数 */
+function executeTimeText(value: ReviewRow["execute_time"]): string {
+  if (value === undefined || value === null || value === "") return "-";
+  return `${value} 秒`;
+}
+
 /** AI 建议详情抽屉（替代原 420px popover：带风险标签、SQL 原文与排版后的建议正文） */
 const aiDetailVisible = ref(false);
 const aiDetailRow = ref<ReviewRow | null>(null);
@@ -206,8 +212,10 @@ async function copyText(text: string, label = "内容") {
       </template>
     </el-table-column>
     <template v-if="phase === 'execute'">
-      <el-table-column label="执行耗时" width="100">
-        <template #default="{ row }">{{ (row as ReviewRow).execute_time }}</template>
+      <el-table-column label="执行耗时" width="110">
+        <template #default="{ row }">
+          {{ executeTimeText((row as ReviewRow).execute_time) }}
+        </template>
       </el-table-column>
       <el-table-column label="阶段" width="140" show-overflow-tooltip>
         <template #default="{ row }">{{ (row as ReviewRow).stagestatus }}</template>
