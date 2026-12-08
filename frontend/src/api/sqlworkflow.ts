@@ -108,7 +108,7 @@ export interface ReviewRow {
   errlevel?: number; // 0 正常 / 1 警告 / 2 错误
   errormessage?: string;
   affected_rows?: number;
-  execute_time?: number;
+  execute_time?: number | string;
   backup_time?: number;
   stagestatus?: string;
   /** AI 审核结果（可选，仅开启 AI SQL 审核且调用成功时存在） */
