@@ -19,7 +19,41 @@ const { instanceName, instanceGroups, currentInstance, loadInstances } =
   useInstanceSelect();
 
 const activeTab = ref("process");
-const commandType = ref("");
+// 进程列表命令过滤：默认全部（此前空值会被后端当成 Query，容易误以为没数据）
+const commandType = ref("All");
+
+/** 命令类型下拉项：按数据库类型给出常用取值，也允许自定义输入 */
+const commandOptions = computed(() => {
+  const all = { value: "All", label: "全部（All）" };
+  const dbType = currentInstance.value?.db_type;
+  if (dbType === "mysql" || dbType === "doris") {
+    return [
+      all,
+      { value: "Not Sleep", label: "非空闲（Not Sleep）" },
+      { value: "Query", label: "查询（Query）" },
+      { value: "Sleep", label: "空闲（Sleep）" },
+    ];
+  }
+  if (dbType === "pgsql") {
+    return [all, { value: "Not Idle", label: "非空闲（Not Idle）" }];
+  }
+  if (dbType === "oracle") {
+    return [
+      all,
+      { value: "Active", label: "活动（Active）" },
+      { value: "Others", label: "非活动（Others）" },
+    ];
+  }
+  if (dbType === "mongo") {
+    return [
+      all,
+      { value: "Active", label: "活动（Active）" },
+      { value: "Full", label: "完整（Full）" },
+      { value: "Inner", label: "内部（Inner）" },
+    ];
+  }
+  return [all];
+});
 
 // 各 tab 数据
 const processList = ref<ProcessRow[]>([]);
@@ -72,7 +106,7 @@ async function loadProcess() {
   try {
     processList.value = await fetchProcess({
       instance_name: currentInstance.value.instance_name,
-      command_type: commandType.value || undefined,
+      command_type: commandType.value || "All",
     });
   } catch {
     // 拦截器已提示
@@ -133,6 +167,8 @@ function onTabChange(name: string | number) {
 }
 
 watch(instanceName, () => {
+  // 切换实例时重置过滤，避免上一台实例的命令类型在新库里无意义
+  commandType.value = "All";
   if (currentInstance.value) onTabChange(activeTab.value);
 });
 
@@ -206,12 +242,21 @@ onMounted(() => {
         <!-- 进程状态 -->
         <el-tab-pane v-if="canViewProcess" label="进程状态" name="process">
           <div class="toolbar">
-            <el-input
+            <el-select
               v-model="commandType"
-              placeholder="command 类型过滤（可空）"
+              filterable
+              allow-create
+              default-first-option
+              placeholder="命令类型"
               style="width: 200px"
-              clearable
-            />
+            >
+              <el-option
+                v-for="opt in commandOptions"
+                :key="opt.value"
+                :label="opt.label"
+                :value="opt.value"
+              />
+            </el-select>
             <el-button @click="loadProcess">刷新</el-button>
             <el-button v-if="canKill" type="danger" :disabled="!processSelection.length" @click="onKill">
               终止会话 ({{ processSelection.length }})
