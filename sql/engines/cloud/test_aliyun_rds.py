@@ -3,12 +3,34 @@ import sys
 import types
 from unittest.mock import Mock
 
+import pytest
+
 aliyun_sdk = types.ModuleType("common.utils.aliyun_sdk")
 aliyun_sdk.Aliyun = Mock(name="Aliyun")
 sys.modules["common.utils.aliyun_sdk"] = aliyun_sdk
 
 from sql.engines.cloud import aliyun_rds
 from sql.engines.cloud.aliyun_rds import AliyunRDS
+
+
+@pytest.mark.parametrize(
+    "limit, offset, page_size, page_number, window_start",
+    [
+        (20, 0, 30, 1, 0),
+        (20, 20, 30, 1, 20),
+        (30, 30, 30, 2, 0),
+        (50, 100, 50, 3, 0),
+        (100, 200, 100, 3, 0),
+        (200, 100, 100, 2, 0),
+    ],
+)
+def test_page_window(limit, offset, page_size, page_number, window_start):
+    """前端分页大小换算为阿里云合法的 30~100 页大小，并给出页内偏移"""
+    assert aliyun_rds._page_window(limit, offset) == (
+        page_size,
+        page_number,
+        window_start,
+    )
 
 
 def _engine():
@@ -45,19 +67,19 @@ def test_slowquery_review_formats_rows_and_request_params(mocker):
     aliyun.return_value.DescribeSlowLogs.return_value = json.dumps(slow_log)
 
     result = _engine().slowquery_review(
-        "2026-06-01", "2026-06-02", "app_db", limit=10, offset=10
+        "2026-06-01", "2026-06-02", "app_db", limit=30, offset=30
     )
 
     aliyun.return_value.DescribeSlowLogs.assert_called_once_with(
         "2026-06-01Z",
         "2026-06-02Z",
-        PageSize=10,
-        PageNumber=2.0,
+        PageSize=30,
+        PageNumber=2,
         DBName="app_db",
     )
     aliyun.utc2local.assert_called_once_with("2026-06-01Z", utc_format="%Y-%m-%dZ")
     assert result["total"] == 1
-    assert result["PageSize"] == 10
+    assert result["PageSize"] == 30
     assert result["PageNumber"] == 2
     assert result["rows"][0]["SQLId"] == "12345678901234567890"
     assert result["rows"][0]["CreateTime"] == "2026-06-01 00:00:00"
@@ -105,15 +127,15 @@ def test_slowquery_review_history_formats_time_and_host(mocker):
         "2026-06-02",
         db_name="app_db",
         sql_id="987",
-        limit=20,
-        offset=20,
+        limit=30,
+        offset=30,
     )
 
     aliyun.return_value.DescribeSlowLogRecords.assert_called_once_with(
         "2026-05-31T16:00Z",
         "2026-06-02T15:59Z",
-        PageSize=20,
-        PageNumber=2.0,
+        PageSize=30,
+        PageNumber=2,
         SQLHASH="987",
         DBName="app_db",
     )
@@ -121,10 +143,10 @@ def test_slowquery_review_history_formats_time_and_host(mocker):
         "2026-06-01T00:00:00Z", utc_format="%Y-%m-%dT%H:%M:%SZ"
     )
     assert result["total"] == 1
-    assert result["PageSize"] == 20
+    assert result["PageSize"] == 30
     assert result["PageNumber"] == 2
     assert result["rows"][0]["ExecutionStartTime"] == "2026-06-01 08:00:00"
-    assert result["rows"][0]["HostAddress"] == "10.0.0.1"
+    assert result["rows"][0]["HostAddress"] == "10.0.0.1[10.0.0.1:3306]"
 
 
 def test_slowquery_review_history_omits_optional_filters(mocker):
