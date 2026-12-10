@@ -1548,7 +1548,8 @@ class OracleEngine(EngineBase):
         elif command_type == "Others":
             sql = "{} and s.status != 'ACTIVE';".format(base_sql)
         else:
-            sql = ""
+            # 非法/未知取值按全部处理，避免拼出空 SQL 直接报错
+            sql = base_sql + ";"
 
         return self.query(sql=sql)
 

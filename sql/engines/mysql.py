@@ -1233,15 +1233,16 @@ class MysqlEngine(EngineBase):
     ):
         """获取连接信息"""
         # command_type 会拼进 command= '...' 字面量：只接受字母/数字/空格/下划线/
-        # 连字符组成的命令名（MySQL 的 command 取值都是这种形态），其余回落到 Query
+        # 连字符组成的命令名（MySQL 的 command 取值都是这种形态），非法值回落到 Query；
+        # 不传或传 All/ALL 表示全部会话
         command_type = "" if command_type is None else str(command_type).strip()
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,31}", command_type or ""):
-            command_type = "Query"
-        if command_type == "All":
+        if not command_type or command_type.lower() == "all":
             sql = base_sql + ";"
         elif command_type == "Not Sleep":
             sql = "{} where command<>'Sleep';".format(base_sql)
         else:
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,31}", command_type):
+                command_type = "Query"
             sql = "{} where command= '{}';".format(base_sql, command_type)
 
         return self.query("information_schema", sql)

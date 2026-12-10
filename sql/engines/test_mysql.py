@@ -1094,8 +1094,11 @@ class TestMysql(SimpleTestCase):
 
         engine.processlist("")
         engine.processlist("Query'")
+        engine.processlist("ALL")
 
-        self.assertIn("command= 'Query';", query.call_args_list[0].args[1])
+        # 空值与 ALL 都表示全部会话，不加过滤条件
+        self.assertNotIn(" where ", query.call_args_list[0].args[1].lower())
+        self.assertNotIn(" where ", query.call_args_list[2].args[1].lower())
         # 含引号的非法命令名不再拼接，直接回落到 Query
         self.assertIn("command= 'Query';", query.call_args_list[1].args[1])
 
