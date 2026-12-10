@@ -255,7 +255,7 @@ class AliyunRdsSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AliyunRdsConfig
-        fields = ("id", "rds_dbinstanceid", "is_enable", "instance", "ak")
+        fields = ("id", "rds_dbinstanceid", "region_id", "is_enable", "instance", "ak")
 
 
 class QueryPrivilegesApplySerializer(serializers.ModelSerializer):

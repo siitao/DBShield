@@ -967,6 +967,13 @@ class AliyunRdsConfig(models.Model):
 
     instance = models.OneToOneField(Instance, on_delete=models.CASCADE)
     rds_dbinstanceid = models.CharField("对应阿里云RDS实例ID", max_length=100)
+    region_id = models.CharField(
+        "阿里云地域ID",
+        max_length=50,
+        default="cn-hangzhou",
+        blank=True,
+        help_text="如 cn-hangzhou、cn-chengdu，用于慢日志等 OpenAPI 调用",
+    )
     ak = models.ForeignKey(
         CloudAccessKey, verbose_name="RDS实例对应的AK配置", on_delete=models.CASCADE
     )

@@ -123,6 +123,8 @@ export function deleteInstance(id: number) {
 export interface AliyunRdsConfig {
   id?: number;
   rds_dbinstanceid: string;
+  /** 阿里云地域ID，如 cn-hangzhou、cn-chengdu；缺省 cn-hangzhou */
+  region_id?: string;
   is_enable: boolean;
   instance: number;
   ak: { id?: number; key_id: string; key_secret: string; remark?: string };
@@ -155,4 +157,22 @@ export function updateRds(id: number, data: Partial<AliyunRdsConfig>) {
 /** 删除 RDS 配置（DELETE /api/v1/instance/rds/<id>/） */
 export function deleteRds(id: number) {
   return request.delete(`/api/v1/instance/rds/${id}/`);
+}
+
+/** 自动检测 RDS 实例地域（POST /api/v1/instance/rds/detect_region/） */
+export function detectRdsRegion(data: {
+  rds_dbinstanceid: string;
+  db_type?: string;
+  /** 编辑已有配置时传，后端复用库里的 AccessKey（Secret 不回显） */
+  rds_id?: number;
+  /** 当前表单里的地域，作为首个候选 */
+  region_hint?: string;
+  /** 实例连接地址，若其中带地域（xxx.mysql.cn-chengdu.rds.aliyuncs.com）可直接命中 */
+  host?: string;
+  ak?: { key_id?: string; key_secret?: string };
+}) {
+  return request.post<{ region_id: string }>(
+    "/api/v1/instance/rds/detect_region/",
+    data,
+  );
 }

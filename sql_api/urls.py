@@ -93,6 +93,10 @@ urlpatterns = [
         "v1/instance/rds/by_instance/",
         api_instance.AliyunRdsByInstance.as_view(),
     ),
+    path(
+        "v1/instance/rds/detect_region/",
+        api_instance.AliyunRdsDetectRegion.as_view(),
+    ),
     path("v1/instance/rds/<int:pk>/", api_instance.AliyunRdsDetail.as_view()),
     path("v1/workflow/", api_workflow.WorkflowList.as_view()),
     path("v1/workflow/sqlcheck/", api_workflow.ExecuteCheck.as_view()),

@@ -20,7 +20,16 @@ const { instanceName, instanceGroups, currentInstance, loadInstances } =
 
 const dbName = ref("");
 const dbOptions = ref<string[]>([]);
-const dateRange = ref<[string, string] | null>(null);
+
+/** 本地日期 YYYY-MM-DD（慢查默认查当天） */
+function todayStr(): string {
+  const d = new Date();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${month}-${day}`;
+}
+
+const dateRange = ref<[string, string] | null>([todayStr(), todayStr()]);
 const activeTab = ref("detail");
 
 const summaryRows = ref<Record<string, unknown>[]>([]);
@@ -48,6 +57,11 @@ const SQL_COLUMNS = new Set([
 
 function isSqlColumn(col: string): boolean {
   return SQL_COLUMNS.has(col.toLowerCase());
+}
+
+/** 列最小宽度：SQL 文本需要更宽，其余字段保持紧凑 */
+function colMinWidth(col: string): number {
+  return isSqlColumn(col) ? 520 : 140;
 }
 
 /**
@@ -541,7 +555,7 @@ onMounted(() => {
               :key="col"
               :prop="col"
               :label="colLabel(col)"
-              min-width="140"
+              :min-width="colMinWidth(col)"
               :show-overflow-tooltip="!isSqlColumn(col)"
             >
               <template v-if="isSqlColumn(col)" #default="{ row }">
@@ -586,7 +600,7 @@ onMounted(() => {
               :key="col"
               :prop="col"
               :label="colLabel(col)"
-              min-width="140"
+              :min-width="colMinWidth(col)"
               :show-overflow-tooltip="!isSqlColumn(col)"
             >
               <template v-if="isSqlColumn(col)" #default="{ row }">

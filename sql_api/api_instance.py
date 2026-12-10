@@ -29,6 +29,7 @@ from sql.engines import get_engine, engine_map
 from sql.utils.resource_group import user_instances
 from .table_instance_locator import resolve_table_instances
 from django.http import Http404
+from common.utils.aliyun_sdk import AliyunApiError, detect_instance_region
 import MySQLdb
 
 logger = logging.getLogger(__name__)
@@ -344,7 +345,9 @@ class AliyunRdsDetail(views.APIView):
         obj.save()
         return Response(AliyunRdsSerializer(obj).data)
 
-    @extend_schema(summary="删除AliyunRDS", description="删除 RDS 配置（不含 ak，ak 留存）")
+    @extend_schema(
+        summary="删除AliyunRDS", description="删除 RDS 配置（不含 ak，ak 留存）"
+    )
     def delete(self, request, pk):
         obj = self.get_object(pk=pk)
         obj.delete()
@@ -357,7 +360,10 @@ class AliyunRdsByInstance(views.APIView):
 
     permission_classes = [AliyunRdsConfigPermission]
 
-    @extend_schema(summary="按实例查AliyunRDS", description="按 instance_id 查 RDS 配置，无则 404。")
+    @extend_schema(
+        summary="按实例查AliyunRDS",
+        description="按 instance_id 查 RDS 配置，无则 404。",
+    )
     def get(self, request):
         instance_id = request.GET.get("instance")
         try:
@@ -365,6 +371,54 @@ class AliyunRdsByInstance(views.APIView):
         except AliyunRdsConfig.DoesNotExist:
             raise Http404
         return Response(AliyunRdsSerializer(obj).data)
+
+
+class AliyunRdsDetectRegion(views.APIView):
+    """自动检测阿里云实例所在地域，供实例表单「地域ID」回填。
+
+    编辑已有配置时 Secret 不回显，可只传 rds_id 复用库里的 AccessKey；
+    新增配置需同时传 ak.key_id / ak.key_secret。
+    """
+
+    permission_classes = [AliyunRdsConfigPermission]
+
+    @extend_schema(
+        summary="自动检测AliyunRDS地域",
+        description="按实例ID查询阿里云真实地域并返回，供表单回填。",
+    )
+    def post(self, request):
+        instance_id = str(request.data.get("rds_dbinstanceid") or "").strip()
+        if not instance_id:
+            return Response(
+                {"msg": "请先填写实例ID"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        ak_data = request.data.get("ak") or {}
+        key_id = str(ak_data.get("key_id") or "").strip()
+        key_secret = str(ak_data.get("key_secret") or "").strip()
+        if not (key_id and key_secret):
+            rds_id = request.data.get("rds_id")
+            try:
+                obj = AliyunRdsConfig.objects.get(pk=rds_id)
+            except (AliyunRdsConfig.DoesNotExist, ValueError, TypeError):
+                return Response(
+                    {"msg": "请先填写 AccessKey ID 和 Secret"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            key_id = obj.ak.raw_key_id
+            key_secret = obj.ak.raw_key_secret
+        try:
+            region_hint = str(request.data.get("region_hint") or "").strip()
+            region_id = detect_instance_region(
+                key_id,
+                key_secret,
+                instance_id,
+                request.data.get("db_type") or "",
+                hints=[region_hint] if region_hint else [],
+                host=str(request.data.get("host") or ""),
+            )
+        except AliyunApiError as e:
+            return Response({"msg": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"region_id": region_id})
 
 
 class InstanceResource(views.APIView):

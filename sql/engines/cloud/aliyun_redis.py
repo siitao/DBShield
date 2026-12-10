@@ -147,7 +147,9 @@ class AliyunRedisEngine:
             # 创建客户端
             ak = rds_config.ak.raw_key_id
             secret = rds_config.ak.raw_key_secret
-            client = AcsClient(ak=ak, secret=secret)
+            # 地域决定 OpenAPI 的 RegionId 与区域接入点，未配置时沿用 SDK 默认值
+            region_id = getattr(rds_config, "region_id", "") or "cn-hangzhou"
+            client = AcsClient(ak=ak, secret=secret, region_id=region_id)
 
             # 创建请求
             request = DescribeSlowLogRecordsRequest.DescribeSlowLogRecordsRequest()
