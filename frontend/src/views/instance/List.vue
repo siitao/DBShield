@@ -16,6 +16,7 @@ import {
   createRds,
   updateRds,
   deleteRds,
+  detectRdsRegion,
   type InstanceRow,
   type InstanceForm,
   type InstanceEngineOption,
@@ -153,6 +154,7 @@ const rdsEnabled = ref(false);
 const rdsForm = reactive({
   id: undefined as number | undefined,
   rds_dbinstanceid: "",
+  region_id: "cn-hangzhou",
   is_enable: false,
   ak_id: undefined as number | undefined,
   key_id: "",
@@ -164,6 +166,7 @@ function resetRds() {
   Object.assign(rdsForm, {
     id: undefined,
     rds_dbinstanceid: "",
+    region_id: "cn-hangzhou",
     is_enable: false,
     ak_id: undefined,
     key_id: "",
@@ -269,6 +272,7 @@ async function openEdit(row: InstanceRow) {
     Object.assign(rdsForm, {
       id: rds.id,
       rds_dbinstanceid: rds.rds_dbinstanceid || "",
+      region_id: rds.region_id || "cn-hangzhou",
       is_enable: rds.is_enable,
       ak_id: rds.ak?.id,
       key_id: rds.ak?.key_id || "",
@@ -293,6 +297,7 @@ async function saveRds(instanceId: number) {
   }
   const payload = {
     rds_dbinstanceid: rdsForm.rds_dbinstanceid.trim(),
+    region_id: rdsForm.region_id.trim() || "cn-hangzhou",
     is_enable: rdsForm.is_enable,
     instance: instanceId,
     ak: {
@@ -306,6 +311,39 @@ async function saveRds(instanceId: number) {
     await updateRds(rdsForm.id, payload);
   } else {
     await createRds(payload);
+  }
+}
+
+const detectingRegion = ref(false);
+
+async function onDetectRegion() {
+  if (!rdsForm.rds_dbinstanceid.trim()) {
+    return ElMessage.warning("请先填写 RDS 实例ID");
+  }
+  if (!rdsForm.id && (!rdsForm.key_id.trim() || !rdsForm.key_secret.trim())) {
+    return ElMessage.warning("请先填写 AccessKey ID 和 Secret");
+  }
+  detectingRegion.value = true;
+  try {
+    const { data } = await detectRdsRegion({
+      rds_dbinstanceid: rdsForm.rds_dbinstanceid.trim(),
+      db_type: form.db_type,
+      // 编辑已有配置时 Secret 不回显，后端按 rds_id 复用库里的 AccessKey
+      rds_id: rdsForm.id,
+      // 当前地域与接入地址里的地域会作为首批候选，命中就不用全地域扫描
+      region_hint: rdsForm.region_id.trim(),
+      host: form.host.trim(),
+      ak: {
+        key_id: rdsForm.key_id.trim(),
+        key_secret: rdsForm.key_secret.trim(),
+      },
+    });
+    rdsForm.region_id = data.region_id;
+    ElMessage.success(`检测到地域：${data.region_id}`);
+  } catch {
+    // 拦截器已提示
+  } finally {
+    detectingRegion.value = false;
   }
 }
 
@@ -609,6 +647,22 @@ onMounted(() => {
                       </el-form-item>
                     </el-col>
                     <el-col :span="12">
+                      <el-form-item label="地域ID" label-width="120px">
+                        <div class="region-input">
+                          <el-input
+                            v-model="rdsForm.region_id"
+                            placeholder="如 cn-hangzhou、cn-chengdu"
+                          />
+                          <el-button
+                            :loading="detectingRegion"
+                            @click="onDetectRegion"
+                          >
+                            自动检测
+                          </el-button>
+                        </div>
+                      </el-form-item>
+                    </el-col>
+                    <el-col :span="12">
                       <el-form-item label="启用" label-width="120px">
                         <el-switch v-model="rdsForm.is_enable" />
                       </el-form-item>
@@ -623,7 +677,7 @@ onMounted(() => {
                         <el-input v-model="rdsForm.key_secret" type="password" show-password />
                       </el-form-item>
                     </el-col>
-                    <el-col :span="24">
+                    <el-col :span="12">
                       <el-form-item label="备注" label-width="120px">
                         <el-input v-model="rdsForm.remark" />
                       </el-form-item>
@@ -677,6 +731,17 @@ onMounted(() => {
 
 .test-result {
   margin-top: 4px;
+}
+
+.region-input {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+
+  :deep(.el-input) {
+    flex: 1;
+    min-width: 0;
+  }
 }
 
 .dialog-footer {

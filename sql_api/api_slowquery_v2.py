@@ -25,6 +25,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from common.utils.extend_json_encoder import encode_json as _encode
+from common.utils.aliyun_sdk import AliyunApiError
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Avg, Count, Max, QuerySet
@@ -540,6 +541,11 @@ class SlowQuerySummaryView(APIView):
 
             return list_response(result["rows"], result["total"])
 
+        except AliyunApiError as e:
+            # 阿里云 OpenAPI 的可展示错误（如地域与实例不匹配）
+            logger.error(f"获取慢查询统计失败: {e}", exc_info=True)
+            return error_response(str(e))
+
         except Exception as e:
             # 只回显通用文案，原始异常进日志（L6：避免泄漏引擎/连接串细节）
             logger.error(f"获取慢查询统计失败: {e}", exc_info=True)
@@ -694,6 +700,11 @@ class SlowQueryDetailView(APIView):
                 return error_response(f"不支持的数据库类型: {db_type}")
 
             return list_response(result["rows"], result["total"])
+
+        except AliyunApiError as e:
+            # 阿里云 OpenAPI 的可展示错误（如地域与实例不匹配）
+            logger.error(f"获取慢查询明细失败: {e}", exc_info=True)
+            return error_response(str(e))
 
         except Exception as e:
             logger.error(f"获取慢查询明细失败: {e}", exc_info=True)
