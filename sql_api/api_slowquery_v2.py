@@ -539,6 +539,11 @@ class SlowQuerySummaryView(APIView):
             else:
                 return error_response(f"不支持的数据库类型: {db_type}")
 
+            # Mongo/Redis 引擎失败时返回 {"status": 1, "msg": ...}（不抛异常），
+            # 这里直接回显真实原因，避免再去取 total 触发 KeyError 把错误盖掉
+            if result.get("status"):
+                return error_response(str(result.get("msg") or "获取慢查询数据失败"))
+
             return list_response(result["rows"], result["total"])
 
         except AliyunApiError as e:
@@ -698,6 +703,11 @@ class SlowQueryDetailView(APIView):
                 )
             else:
                 return error_response(f"不支持的数据库类型: {db_type}")
+
+            # Mongo/Redis 引擎失败时返回 {"status": 1, "msg": ...}（不抛异常），
+            # 这里直接回显真实原因，避免再去取 total 触发 KeyError 把错误盖掉
+            if result.get("status"):
+                return error_response(str(result.get("msg") or "获取慢查询数据失败"))
 
             return list_response(result["rows"], result["total"])
 

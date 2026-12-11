@@ -11,6 +11,12 @@ from aliyunsdkcore.client import AcsClient
 from aliyunsdkdds.request.v20151201 import DescribeSlowLogRecordsRequest
 import simplejson
 
+from common.utils.aliyun_paging import (
+    PAGE_SIZE_MAX,
+    SUMMARY_MAX_PAGES,
+    fetch_page_window,
+)
+from common.utils.aliyun_sdk import format_query_time_range
 from sql.models import AliyunRdsConfig
 
 logger = logging.getLogger("default")
@@ -30,25 +36,6 @@ class AliyunMongoEngine:
         except AliyunRdsConfig.DoesNotExist:
             raise Exception(f"实例 {self.instance_name} 未关联阿里云 RDS 配置")
 
-    def _format_time(self, time_str, for_query=False):
-        """格式化时间为阿里云 API 需要的格式"""
-        if isinstance(time_str, str):
-            try:
-                dt = datetime.datetime.strptime(time_str, "%Y-%m-%d")
-            except ValueError:
-                try:
-                    dt = datetime.datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    return time_str
-        elif isinstance(time_str, datetime.datetime):
-            dt = time_str
-        else:
-            return str(time_str)
-
-        if for_query:
-            return dt.strftime("%Y-%m-%dT%H:%MZ")
-        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
     def slowquery_review(self, start_time, end_time, db_name=None, limit=50, offset=0):
         """
         获取 MongoDB 慢查询统计（聚合）
@@ -57,17 +44,35 @@ class AliyunMongoEngine:
         这里通过明细数据聚合实现
         """
         try:
-            # 先获取明细数据
-            result = self.slowquery_review_history(
-                start_time, end_time, db_name, None, limit, offset
-            )
+            # 阿里云没有服务端聚合接口：先分页拉取窗口内明细再聚合，
+            # 只聚合当前页会导致翻页后统计结果与 total 错乱
+            all_rows = []
+            total_detail = 0
+            page_number = 1
+            while page_number <= SUMMARY_MAX_PAGES:
+                page = self.slowquery_review_history(
+                    start_time,
+                    end_time,
+                    db_name,
+                    None,
+                    PAGE_SIZE_MAX,
+                    (page_number - 1) * PAGE_SIZE_MAX,
+                )
+                if page.get("status"):
+                    return page
+                batch = page.get("rows") or []
+                total_detail = page.get("total") or 0
+                all_rows.extend(batch)
+                if not batch or page_number * PAGE_SIZE_MAX >= total_detail:
+                    break
+                page_number += 1
 
-            if not result.get("rows"):
+            if not all_rows:
                 return {"total": 0, "rows": []}
 
             # 按 SQLText 聚合统计
             stats = {}
-            for row in result["rows"]:
+            for row in all_rows:
                 sql_text = row.get("SQLText", "")
                 if not sql_text:
                     continue
@@ -139,14 +144,8 @@ class AliyunMongoEngine:
         try:
             rds_config = self._get_rds_config()
 
-            # 格式化时间
-            start_str = self._format_time(start_time, for_query=True)
-            end_str = self._format_time(end_time, for_query=True)
-
-            # 计算页数。阿里云 DescribeSlowLogRecords 的 PageSize 只接受 [30, 100]，
-            # 前端"20条/页"等小分页会报 InvalidPageSize，这里钳制到合法区间
-            page_size = min(max(int(limit), 30), 100)
-            page_number = (int(offset) // page_size) + 1
+            # 格式化时间（起止相同会被阿里云拒绝，自动补足一天）
+            start_str, end_str = format_query_time_range(start_time, end_time)
 
             # 创建客户端
             ak = rds_config.ak.raw_key_id
@@ -155,24 +154,24 @@ class AliyunMongoEngine:
             region_id = getattr(rds_config, "region_id", "") or "cn-hangzhou"
             client = AcsClient(ak=ak, secret=secret, region_id=region_id)
 
-            # 创建请求
-            request = DescribeSlowLogRecordsRequest.DescribeSlowLogRecordsRequest()
-            request.set_DBInstanceId(rds_config.rds_dbinstanceid)
-            request.set_StartTime(start_str)
-            request.set_EndTime(end_str)
-            request.set_PageSize(page_size)
-            request.set_PageNumber(page_number)
-            request.set_OrderType("desc")
+            def fetch_page(page_size, page_number):
+                request = DescribeSlowLogRecordsRequest.DescribeSlowLogRecordsRequest()
+                request.set_DBInstanceId(rds_config.rds_dbinstanceid)
+                request.set_StartTime(start_str)
+                request.set_EndTime(end_str)
+                request.set_PageSize(page_size)
+                request.set_PageNumber(page_number)
+                request.set_OrderType("desc")
+                if db_name:
+                    request.set_DBName(db_name)
+                response = client.do_action_with_exception(request)
+                data = simplejson.loads(response.decode("utf-8"))
+                return (
+                    (data.get("Items") or {}).get("LogRecords") or [],
+                    data.get("TotalRecordCount", 0),
+                )
 
-            if db_name:
-                request.set_DBName(db_name)
-
-            # 调用阿里云 API
-            response = client.do_action_with_exception(request)
-            data = simplejson.loads(response.decode("utf-8"))
-
-            total = data.get("TotalRecordCount", 0)
-            items = data.get("Items", {}).get("LogRecords", [])
+            items, total, _, _ = fetch_page_window(fetch_page, limit, offset)
 
             # 格式化返回数据
             rows = []

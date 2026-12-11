@@ -2,22 +2,10 @@
 import simplejson as json
 import datetime
 
+from common.utils.aliyun_paging import fetch_page_window
 from common.utils.aliyun_sdk import Aliyun
 from sql.models import AliyunRdsConfig
 from sql.engines.mysql import MysqlEngine
-
-# 阿里云慢日志接口的 PageSize 只接受 30~100，超范围会报
-# InvalidParameter（前端分页大小可能是 20/50/100/200）
-PAGE_SIZE_MIN = 30
-PAGE_SIZE_MAX = 100
-
-
-def _page_window(limit, offset):
-    """把前端分页换算成阿里云合法页大小，返回 (页大小, 起始页码, 页内偏移)"""
-    limit = max(int(limit), 1)
-    offset = max(int(offset), 0)
-    page_size = min(max(limit, PAGE_SIZE_MIN), PAGE_SIZE_MAX)
-    return page_size, offset // page_size + 1, offset % page_size
 
 
 class AliyunRDS(MysqlEngine):
@@ -33,15 +21,6 @@ class AliyunRDS(MysqlEngine):
 
     # 获取SQL慢日志统计
     def slowquery_review(self, start_time, end_time, db_name, limit, offset):
-        limit = int(limit)
-        offset = int(offset)
-        # 阿里云 PageSize 只接受 30~100，换算成合法页大小并记录页内偏移
-        page_size, page_number, window_start = _page_window(limit, offset)
-        values = {"PageSize": page_size}
-        # DBName非必传
-        if db_name:
-            values["DBName"] = db_name
-
         # UTC时间转化成阿里云需求的时间格式
         start_time = "%sZ" % start_time
         end_time = "%sZ" % end_time
@@ -51,61 +30,38 @@ class AliyunRDS(MysqlEngine):
             instance__instance_name=self.instance_name
         )
 
-        # 前端分页大小可能与阿里云页大小不一致（20/200 等），
-        # 按需拉取多页后裁剪成前端要的窗口
-        first_page = page_number
-        rows = []
-        total = 0
-        max_pages = (window_start + limit + page_size - 1) // page_size + 1
-        fetched = 0
-        while len(rows) < window_start + limit and fetched < max_pages:
-            values["PageNumber"] = page_number
+        def fetch_page(page_size, page_number):
+            values = {"PageSize": page_size, "PageNumber": page_number}
+            # DBName非必传
+            if db_name:
+                values["DBName"] = db_name
             slowsql = Aliyun(rds=instance_info).DescribeSlowLogs(
                 start_time, end_time, **values
             )
             data = json.loads(slowsql)
-            total = data["TotalRecordCount"]
-            batch = data["Items"]["SQLSlowLog"]
-            if not batch:
-                break
-            rows.extend(batch)
-            fetched += 1
-            if page_number * page_size >= total:
-                break
-            page_number += 1
+            return data["Items"]["SQLSlowLog"], data["TotalRecordCount"]
 
-        sql_slow_log = rows[window_start : window_start + limit]
+        rows, total, page_size, first_page = fetch_page_window(
+            fetch_page, limit, offset
+        )
         # 解决table数据丢失精度、格式化时间
-        for SlowLog in sql_slow_log:
+        for SlowLog in rows:
             SlowLog["SQLId"] = str(SlowLog["SQLHASH"])
             SlowLog["CreateTime"] = Aliyun.utc2local(
                 SlowLog["CreateTime"], utc_format="%Y-%m-%dZ"
             )
 
-        result = {
+        return {
             "total": total,
-            "rows": sql_slow_log,
+            "rows": rows,
             "PageSize": page_size,
             "PageNumber": first_page,
         }
-        # 返回查询结果
-        return result
 
     # 获取SQL慢日志明细
     def slowquery_review_history(
         self, start_time, end_time, db_name, sql_id, limit, offset
     ):
-        limit = int(limit)
-        offset = int(offset)
-        # 阿里云 PageSize 只接受 30~100，换算成合法页大小并记录页内偏移
-        page_size, page_number, window_start = _page_window(limit, offset)
-        values = {"PageSize": page_size}
-        # SQLId、DBName非必传
-        if sql_id:
-            values["SQLHASH"] = sql_id
-        if db_name:
-            values["DBName"] = db_name
-
         # UTC时间转化成阿里云需求的时间格式
         start_time = datetime.datetime.strptime(
             start_time, "%Y-%m-%d"
@@ -118,42 +74,31 @@ class AliyunRDS(MysqlEngine):
             instance__instance_name=self.instance_name
         )
 
-        # 前端分页大小可能与阿里云页大小不一致（20/200 等），
-        # 按需拉取多页后裁剪成前端要的窗口
-        first_page = page_number
-        rows = []
-        total = 0
-        max_pages = (window_start + limit + page_size - 1) // page_size + 1
-        fetched = 0
-        while len(rows) < window_start + limit and fetched < max_pages:
-            values["PageNumber"] = page_number
+        def fetch_page(page_size, page_number):
+            values = {"PageSize": page_size, "PageNumber": page_number}
+            # SQLId、DBName非必传
+            if sql_id:
+                values["SQLHASH"] = sql_id
+            if db_name:
+                values["DBName"] = db_name
             slowsql = Aliyun(rds=instance_info).DescribeSlowLogRecords(
                 start_time, end_time, **values
             )
             data = json.loads(slowsql)
-            total = data["TotalRecordCount"]
-            batch = data["Items"]["SQLSlowRecord"]
-            if not batch:
-                break
-            rows.extend(batch)
-            fetched += 1
-            if page_number * page_size >= total:
-                break
-            page_number += 1
+            return data["Items"]["SQLSlowRecord"], data["TotalRecordCount"]
 
-        sql_slow_record = rows[window_start : window_start + limit]
-        for SlowRecord in sql_slow_record:
+        rows, total, page_size, first_page = fetch_page_window(
+            fetch_page, limit, offset
+        )
+        for SlowRecord in rows:
             SlowRecord["ExecutionStartTime"] = Aliyun.utc2local(
                 SlowRecord["ExecutionStartTime"], utc_format="%Y-%m-%dT%H:%M:%SZ"
             )
             # HostAddress 保持原样，不做处理
 
-        result = {
+        return {
             "total": total,
-            "rows": sql_slow_record,
+            "rows": rows,
             "PageSize": page_size,
             "PageNumber": first_page,
         }
-
-        # 返回查询结果
-        return result

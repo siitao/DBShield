@@ -198,6 +198,23 @@ def test_detect_instance_region_unknown_type():
     assert "无法识别实例类型" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "start, end, expected",
+    [
+        # 同一天（前端默认范围）：结束时间补足一天，避免 start == end 被拒绝
+        ("2026-12-11", "2026-12-11", ("2026-12-11T00:00Z", "2026-12-12T00:00Z")),
+        ("2026-12-10", "2026-12-11", ("2026-12-10T00:00Z", "2026-12-11T00:00Z")),
+        (
+            "2026-12-11 08:30:00",
+            "2026-12-11 09:00:00",
+            ("2026-12-11T08:30Z", "2026-12-11T09:00Z"),
+        ),
+    ],
+)
+def test_format_query_time_range(start, end, expected):
+    assert aliyun_sdk.format_query_time_range(start, end) == expected
+
+
 def test_detect_instance_region_not_found(mocker):
     """实例不存在时提示检查实例ID与 AK"""
     mocker.patch.object(aliyun_sdk, "_list_regions", return_value=["cn-hangzhou"])
