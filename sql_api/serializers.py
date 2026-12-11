@@ -237,16 +237,37 @@ class CloudAccessKeySerializer(serializers.ModelSerializer):
 
 
 class AliyunRdsSerializer(serializers.ModelSerializer):
-    ak = CloudAccessKeySerializer()
+    ak = CloudAccessKeySerializer(required=False)
+    ak_id = serializers.IntegerField(
+        required=False, write_only=True, help_text="复用已有 AccessKey 的 id"
+    )
+
+    def validate(self, attrs):
+        if not attrs.get("ak") and not attrs.get("ak_id"):
+            raise serializers.ValidationError(
+                {"errors": "请填写 AccessKey 或选择已有 AccessKey"}
+            )
+        return attrs
 
     def create(self, validated_data):
-        """创建包含accesskey的aliyunrds实例"""
-        rds_data = validated_data.pop("ak")
+        """创建 aliyunrds 配置：可复用已有 AccessKey，或随配置新建一条"""
+        rds_data = validated_data.pop("ak", None)
+        ak_id = validated_data.pop("ak_id", None)
 
         try:
             with transaction.atomic():
-                ak = CloudAccessKey.objects.create(**rds_data)
+                if ak_id:
+                    try:
+                        ak = CloudAccessKey.objects.get(pk=ak_id)
+                    except CloudAccessKey.DoesNotExist:
+                        raise serializers.ValidationError(
+                            {"errors": "选择的 AccessKey 不存在"}
+                        )
+                else:
+                    ak = CloudAccessKey.objects.create(**rds_data)
                 rds = AliyunRdsConfig.objects.create(ak=ak, **validated_data)
+        except serializers.ValidationError:
+            raise
         except Exception as e:
             logger.error(f"创建AliyunRds报错，错误信息：{traceback.format_exc()}")
             raise serializers.ValidationError({"errors": str(e)})
@@ -255,7 +276,15 @@ class AliyunRdsSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AliyunRdsConfig
-        fields = ("id", "rds_dbinstanceid", "region_id", "is_enable", "instance", "ak")
+        fields = (
+            "id",
+            "rds_dbinstanceid",
+            "region_id",
+            "is_enable",
+            "instance",
+            "ak",
+            "ak_id",
+        )
 
 
 class QueryPrivilegesApplySerializer(serializers.ModelSerializer):

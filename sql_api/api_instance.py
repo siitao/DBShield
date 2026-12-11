@@ -11,6 +11,7 @@ from .serializers import (
     InstanceDetailSerializer,
     TunnelSerializer,
     AliyunRdsSerializer,
+    CloudAccessKeySerializer,
     InstanceResourceSerializer,
     InstanceResourceListSerializer,
     TableInstanceLookupSerializer,
@@ -22,6 +23,7 @@ from sql.models import (
     Instance,
     Tunnel,
     AliyunRdsConfig,
+    CloudAccessKey,
     InstanceTag,
     DB_TYPE_CHOICES,
 )
@@ -300,6 +302,22 @@ class AliyunRdsList(generics.ListAPIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+class CloudAccessKeyList(views.APIView):
+    """阿里云 AccessKey 清单（供实例表单选择已有 AK，Secret 不回显）。"""
+
+    permission_classes = [AliyunRdsConfigPermission]
+
+    @extend_schema(
+        summary="AccessKey清单",
+        description="返回可复用的阿里云 AccessKey（id/key_id/remark，不含 Secret）。",
+    )
+    def get(self, request):
+        rows = CloudAccessKeySerializer(
+            CloudAccessKey.objects.order_by("id"), many=True
+        ).data
+        return Response(rows)
+
+
 class AliyunRdsDetail(views.APIView):
     """单个 AliyunRDS 配置：按 pk 查 / 改 / 删。OneToOne 到 Instance。"""
 
@@ -319,29 +337,42 @@ class AliyunRdsDetail(views.APIView):
     @extend_schema(
         summary="更新AliyunRDS",
         request=AliyunRdsSerializer,
-        description="更新 RDS 配置及其 AccessKey。",
+        description="更新 RDS 配置；可切换到已有 AccessKey（ak_id）或更新其密钥字段。",
     )
     def put(self, request, pk):
         obj = self.get_object(pk=pk)
         data = request.data
         obj.rds_dbinstanceid = data.get("rds_dbinstanceid", obj.rds_dbinstanceid)
         obj.is_enable = data.get("is_enable", obj.is_enable)
-        ak_data = data.get("ak") or {}
-        # H6：修复二次加密损坏——key_secret 不回显（write_only），只接受新值；
-        # key_id 客户端回传的是明文（序列化器已解密），仅当显式提供时才落库，
-        # 避免把库中密文再次加密
-        ak_changed = False
-        if ak_data.get("key_id"):
-            obj.ak.key_id = ak_data["key_id"]
-            ak_changed = True
-        if ak_data.get("key_secret"):
-            obj.ak.key_secret = ak_data["key_secret"]
-            ak_changed = True
-        if ak_data.get("remark") is not None:
-            obj.ak.remark = ak_data["remark"]
-            ak_changed = True
-        if ak_changed:
-            obj.ak.save()
+        if "region_id" in data:
+            obj.region_id = str(data.get("region_id") or "").strip() or "cn-hangzhou"
+        ak_id = data.get("ak_id")
+        if ak_id:
+            # 切换到另一条已有 AccessKey（不修改原 AK 内容）
+            try:
+                obj.ak = CloudAccessKey.objects.get(pk=ak_id)
+            except CloudAccessKey.DoesNotExist:
+                return Response(
+                    {"msg": "选择的 AccessKey 不存在"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        else:
+            ak_data = data.get("ak") or {}
+            # H6：修复二次加密损坏——key_secret 不回显（write_only），只接受新值；
+            # key_id 客户端回传的是明文（序列化器已解密），仅当显式提供时才落库，
+            # 避免把库中密文再次加密
+            ak_changed = False
+            if ak_data.get("key_id"):
+                obj.ak.key_id = ak_data["key_id"]
+                ak_changed = True
+            if ak_data.get("key_secret"):
+                obj.ak.key_secret = ak_data["key_secret"]
+                ak_changed = True
+            if ak_data.get("remark") is not None:
+                obj.ak.remark = ak_data["remark"]
+                ak_changed = True
+            if ak_changed:
+                obj.ak.save()
         obj.save()
         return Response(AliyunRdsSerializer(obj).data)
 
@@ -397,15 +428,28 @@ class AliyunRdsDetectRegion(views.APIView):
         key_secret = str(ak_data.get("key_secret") or "").strip()
         if not (key_id and key_secret):
             rds_id = request.data.get("rds_id")
+            ak_id = request.data.get("ak_id")
             try:
-                obj = AliyunRdsConfig.objects.get(pk=rds_id)
-            except (AliyunRdsConfig.DoesNotExist, ValueError, TypeError):
+                if ak_id:
+                    ak_obj = CloudAccessKey.objects.get(pk=ak_id)
+                    key_id = ak_obj.raw_key_id
+                    key_secret = ak_obj.raw_key_secret
+                elif rds_id:
+                    obj = AliyunRdsConfig.objects.get(pk=rds_id)
+                    key_id = obj.ak.raw_key_id
+                    key_secret = obj.ak.raw_key_secret
+                else:
+                    raise ValueError
+            except (AliyunRdsConfig.DoesNotExist, CloudAccessKey.DoesNotExist):
+                return Response(
+                    {"msg": "选择的 AccessKey 不存在"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            except (ValueError, TypeError):
                 return Response(
                     {"msg": "请先填写 AccessKey ID 和 Secret"},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            key_id = obj.ak.raw_key_id
-            key_secret = obj.ak.raw_key_secret
         try:
             region_hint = str(request.data.get("region_hint") or "").strip()
             region_id = detect_instance_region(
