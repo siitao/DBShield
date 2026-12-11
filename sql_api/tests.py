@@ -376,6 +376,53 @@ class TestInstance(APITestCase):
         self.assertEqual(r.status_code, status.HTTP_201_CREATED)
         self.assertEqual(r.json()["rds_dbinstanceid"], "bbc")
 
+    def test_create_aliyunrds_reuses_accesskey(self):
+        """选择已有 AccessKey 时复用，不重复创建"""
+        ins = Instance.objects.create(
+            instance_name="reuse_ins",
+            type="slave",
+            db_type="mysql",
+            host="reuse_host",
+            port=3306,
+        )
+        before = CloudAccessKey.objects.count()
+        r = self.client.post(
+            "/api/v1/instance/rds/",
+            {
+                "rds_dbinstanceid": "rm-reuse",
+                "is_enable": False,
+                "instance": ins.id,
+                "ak_id": self.ak.id,
+            },
+            format="json",
+        )
+        self.assertEqual(r.status_code, status.HTTP_201_CREATED)
+        cfg = AliyunRdsConfig.objects.get(instance=ins)
+        self.assertEqual(cfg.ak_id, self.ak.id)
+        self.assertEqual(CloudAccessKey.objects.count(), before)
+
+    def test_update_aliyunrds_region(self):
+        """更新 RDS 配置需要保存 region_id（此前 PUT 会忽略）"""
+        r = self.client.put(
+            f"/api/v1/instance/rds/{self.rds.id}/",
+            {
+                "rds_dbinstanceid": "abc",
+                "is_enable": True,
+                "region_id": "cn-chengdu",
+            },
+            format="json",
+        )
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.rds.refresh_from_db()
+        self.assertEqual(self.rds.region_id, "cn-chengdu")
+
+    def test_access_keys_hides_secret(self):
+        """AccessKey 清单不返回 Secret"""
+        r = self.client.get("/api/v1/instance/rds/access_keys/")
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(r.json()), 1)
+        self.assertNotIn("key_secret", r.json()[0])
+
     def test_get_tunnel_list(self):
         """测试获取隧道清单"""
         r = self.client.get("/api/v1/instance/tunnel/", format="json")

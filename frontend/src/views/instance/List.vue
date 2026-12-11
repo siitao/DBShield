@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, watch, onMounted } from "vue";
+import { ref, reactive, computed, watch, onMounted } from "vue";
 import { Search, Refresh, Plus } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useAuthStore } from "@/stores/auth";
@@ -17,11 +17,14 @@ import {
   updateRds,
   deleteRds,
   detectRdsRegion,
+  fetchAccessKeys,
   type InstanceRow,
   type InstanceForm,
   type InstanceEngineOption,
   type InstanceTagRow,
   type TunnelRow,
+  type CloudAccessKeyRow,
+  type AliyunRdsConfig,
 } from "@/api/instance";
 import { fetchResourceGroups, type ResourceGroupRow } from "@/api/group";
 
@@ -151,6 +154,12 @@ const testResult = ref<{ ok: boolean; msg: string } | null>(null);
 
 // Aliyun RDS（可选，OneToOne）
 const rdsEnabled = ref(false);
+// AccessKey 来源：复用已有 AK / 新建一条（同一账号多实例不用重复填写）
+const akMode = ref<"existing" | "new">("new");
+const accessKeys = ref<CloudAccessKeyRow[]>([]);
+const selectedAk = computed(() =>
+  accessKeys.value.find((k) => k.id === rdsForm.ak_id),
+);
 const rdsForm = reactive({
   id: undefined as number | undefined,
   rds_dbinstanceid: "",
@@ -173,6 +182,7 @@ function resetRds() {
     key_secret: "",
     remark: "",
   });
+  akMode.value = "new";
   rdsEnabled.value = false;
 }
 
@@ -216,16 +226,18 @@ function onDbTypeChange(value: string) {
 
 async function loadOptions() {
   try {
-    const [t, tn, g, e] = await Promise.all([
+    const [t, tn, g, e, keys] = await Promise.all([
       fetchInstanceTags(),
       fetchTunnels(),
       fetchResourceGroups({ size: 1000 }),
       fetchInstanceEngines(),
+      fetchAccessKeys(),
     ]);
     tags.value = t;
     tunnels.value = tn.data.results || [];
     groups.value = g.data.results || [];
     dbTypes.value = e;
+    accessKeys.value = keys.data || [];
   } catch {
     // 拦截器已提示
   }
@@ -234,6 +246,11 @@ async function loadOptions() {
 async function openCreate() {
   isEdit.value = false;
   resetForm();
+  // 默认复用已有 AccessKey（同一账号下多实例免重复填写），没有则新建
+  if (accessKeys.value.length) {
+    akMode.value = "existing";
+    rdsForm.ak_id = accessKeys.value[0].id;
+  }
   dialogVisible.value = true;
 }
 
@@ -269,6 +286,7 @@ async function openEdit(row: InstanceRow) {
   const rds = await fetchInstanceRds(row.id);
   if (rds) {
     rdsEnabled.value = true;
+    akMode.value = "existing";
     Object.assign(rdsForm, {
       id: rds.id,
       rds_dbinstanceid: rds.rds_dbinstanceid || "",
@@ -276,9 +294,17 @@ async function openEdit(row: InstanceRow) {
       is_enable: rds.is_enable,
       ak_id: rds.ak?.id,
       key_id: rds.ak?.key_id || "",
-      key_secret: rds.ak?.key_secret || "",
+      key_secret: "",
       remark: rds.ak?.remark || "",
     });
+    // 清单里没有当前 AK（如刚被别人删过）时补一条，避免下拉框显示为空
+    if (rds.ak?.id && !accessKeys.value.some((k) => k.id === rds.ak?.id)) {
+      accessKeys.value.push({
+        id: rds.ak.id,
+        key_id: rds.ak.key_id,
+        remark: rds.ak.remark,
+      });
+    }
   }
 }
 
@@ -288,25 +314,33 @@ async function saveRds(instanceId: number) {
     if (rdsForm.id) await deleteRds(rdsForm.id).catch(() => {});
     return;
   }
-  if (!rdsForm.rds_dbinstanceid.trim() || !rdsForm.key_id.trim()) {
-    throw new Error("RDS 配置不完整：需填实例ID、AccessKey ID");
+  if (!rdsForm.rds_dbinstanceid.trim()) {
+    throw new Error("RDS 配置不完整：需填实例ID");
   }
-  // 新增必须填 Secret；编辑留空 = 保持原值（key_secret 后端 write_only 不回显，无法回填）
-  if (!rdsForm.id && !rdsForm.key_secret.trim()) {
-    throw new Error("RDS 配置不完整：需填 AccessKey Secret");
-  }
-  const payload = {
+  const payload: AliyunRdsConfig = {
     rds_dbinstanceid: rdsForm.rds_dbinstanceid.trim(),
     region_id: rdsForm.region_id.trim() || "cn-hangzhou",
     is_enable: rdsForm.is_enable,
     instance: instanceId,
-    ak: {
-      id: rdsForm.ak_id,
+  };
+  if (akMode.value === "existing") {
+    // 复用已有 AccessKey：只传 id，不再重复录入密钥
+    if (!rdsForm.ak_id) throw new Error("RDS 配置不完整：请选择 AccessKey");
+    payload.ak_id = rdsForm.ak_id;
+  } else {
+    // 新建 AccessKey：必须填 ID + Secret
+    if (!rdsForm.key_id.trim()) {
+      throw new Error("RDS 配置不完整：需填 AccessKey ID");
+    }
+    if (!rdsForm.key_secret.trim()) {
+      throw new Error("RDS 配置不完整：需填 AccessKey Secret");
+    }
+    payload.ak = {
       key_id: rdsForm.key_id.trim(),
       key_secret: rdsForm.key_secret.trim(),
       remark: rdsForm.remark || "",
-    },
-  };
+    };
+  }
   if (rdsForm.id) {
     await updateRds(rdsForm.id, payload);
   } else {
@@ -320,7 +354,9 @@ async function onDetectRegion() {
   if (!rdsForm.rds_dbinstanceid.trim()) {
     return ElMessage.warning("请先填写 RDS 实例ID");
   }
-  if (!rdsForm.id && (!rdsForm.key_id.trim() || !rdsForm.key_secret.trim())) {
+  if (akMode.value === "existing") {
+    if (!rdsForm.ak_id) return ElMessage.warning("请先选择 AccessKey");
+  } else if (!rdsForm.key_id.trim() || !rdsForm.key_secret.trim()) {
     return ElMessage.warning("请先填写 AccessKey ID 和 Secret");
   }
   detectingRegion.value = true;
@@ -330,13 +366,18 @@ async function onDetectRegion() {
       db_type: form.db_type,
       // 编辑已有配置时 Secret 不回显，后端按 rds_id 复用库里的 AccessKey
       rds_id: rdsForm.id,
+      // 选择已有 AK 时后端按其 id 取密钥
+      ak_id: akMode.value === "existing" ? rdsForm.ak_id : undefined,
       // 当前地域与接入地址里的地域会作为首批候选，命中就不用全地域扫描
       region_hint: rdsForm.region_id.trim(),
       host: form.host.trim(),
-      ak: {
-        key_id: rdsForm.key_id.trim(),
-        key_secret: rdsForm.key_secret.trim(),
-      },
+      ak:
+        akMode.value === "new"
+          ? {
+              key_id: rdsForm.key_id.trim(),
+              key_secret: rdsForm.key_secret.trim(),
+            }
+          : undefined,
     });
     rdsForm.region_id = data.region_id;
     ElMessage.success(`检测到地域：${data.region_id}`);
@@ -667,21 +708,65 @@ onMounted(() => {
                         <el-switch v-model="rdsForm.is_enable" />
                       </el-form-item>
                     </el-col>
-                    <el-col :span="12">
-                      <el-form-item label="AccessKey ID" label-width="120px">
-                        <el-input v-model="rdsForm.key_id" />
+                    <el-col :span="24">
+                      <el-form-item label="AccessKey" label-width="120px">
+                        <el-radio-group v-model="akMode">
+                          <el-radio-button
+                            value="existing"
+                            :disabled="!accessKeys.length"
+                          >
+                            选择已有
+                          </el-radio-button>
+                          <el-radio-button value="new">新建</el-radio-button>
+                        </el-radio-group>
                       </el-form-item>
                     </el-col>
-                    <el-col :span="12">
-                      <el-form-item label="AccessKey Secret" label-width="120px">
-                        <el-input v-model="rdsForm.key_secret" type="password" show-password />
-                      </el-form-item>
-                    </el-col>
-                    <el-col :span="12">
-                      <el-form-item label="备注" label-width="120px">
-                        <el-input v-model="rdsForm.remark" />
-                      </el-form-item>
-                    </el-col>
+                    <template v-if="akMode === 'existing'">
+                      <el-col :span="12">
+                        <el-form-item label="已有 AccessKey" label-width="120px">
+                          <el-select
+                            v-model="rdsForm.ak_id"
+                            filterable
+                            style="width: 100%"
+                            placeholder="选择 AccessKey"
+                          >
+                            <el-option
+                              v-for="k in accessKeys"
+                              :key="k.id"
+                              :label="`${k.remark || '未命名'}（${k.key_id}）`"
+                              :value="k.id"
+                            />
+                          </el-select>
+                        </el-form-item>
+                      </el-col>
+                      <el-col :span="12">
+                        <el-form-item label="Key ID" label-width="120px">
+                          <el-input :model-value="selectedAk?.key_id || ''" disabled />
+                        </el-form-item>
+                      </el-col>
+                      <el-col :span="24">
+                        <el-form-item label="备注" label-width="120px">
+                          <el-input :model-value="selectedAk?.remark || ''" disabled />
+                        </el-form-item>
+                      </el-col>
+                    </template>
+                    <template v-else>
+                      <el-col :span="12">
+                        <el-form-item label="AccessKey ID" label-width="120px">
+                          <el-input v-model="rdsForm.key_id" />
+                        </el-form-item>
+                      </el-col>
+                      <el-col :span="12">
+                        <el-form-item label="AccessKey Secret" label-width="120px">
+                          <el-input v-model="rdsForm.key_secret" type="password" show-password />
+                        </el-form-item>
+                      </el-col>
+                      <el-col :span="12">
+                        <el-form-item label="备注" label-width="120px">
+                          <el-input v-model="rdsForm.remark" />
+                        </el-form-item>
+                      </el-col>
+                    </template>
                   </el-row>
                 </template>
               </el-collapse-item>

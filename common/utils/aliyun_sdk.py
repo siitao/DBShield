@@ -31,6 +31,40 @@ class AliyunApiError(Exception):
     """阿里云 OpenAPI 的错误，消息可安全展示给用户（不含连接串等内部细节）"""
 
 
+def _parse_datetime(value):
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, str):
+        for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def _format_query_dt(value):
+    dt = _parse_datetime(value)
+    if dt is None:
+        return value if isinstance(value, str) else str(value)
+    return dt.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def format_query_time_range(start_time, end_time):
+    """格式化阿里云慢日志查询的起止时间（UTC，形如 2026-12-11T00:00Z）。
+
+    前端默认查「当天」，起止日期相同会被格式化成同一时刻，阿里云会报
+    InvalidTimeRange / InvalidParam；这里把结束时间补足一天。
+    """
+    start_dt = _parse_datetime(start_time)
+    end_dt = _parse_datetime(end_time)
+    if start_dt and end_dt and end_dt <= start_dt:
+        end_dt = start_dt + datetime.timedelta(days=1)
+    return _format_query_dt(start_dt or start_time), _format_query_dt(
+        end_dt or end_time
+    )
+
+
 def _detect_product(instance_id, db_type=""):
     """按实例ID前缀识别云产品，前缀无法识别时退回 db_type"""
     iid = (instance_id or "").strip().lower()

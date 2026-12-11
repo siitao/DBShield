@@ -127,7 +127,22 @@ export interface AliyunRdsConfig {
   region_id?: string;
   is_enable: boolean;
   instance: number;
-  ak: { id?: number; key_id: string; key_secret: string; remark?: string };
+  /** 复用已有 AccessKey（与 ak 二选一） */
+  ak_id?: number;
+  /** 新建 AccessKey（与 ak_id 二选一） */
+  ak?: { id?: number; key_id: string; key_secret: string; remark?: string };
+}
+
+export interface CloudAccessKeyRow {
+  id: number;
+  type?: string;
+  key_id: string;
+  remark?: string;
+}
+
+/** AccessKey 清单（GET /api/v1/instance/rds/access_keys/，不含 Secret） */
+export function fetchAccessKeys() {
+  return request.get<CloudAccessKeyRow[]>("/api/v1/instance/rds/access_keys/");
 }
 
 /** 查某实例的 RDS 配置（GET /api/v1/instance/rds/by_instance/?instance=<id>） */
@@ -143,10 +158,9 @@ export function fetchInstanceRds(instanceId: number) {
 
 /** 创建 RDS 配置（POST /api/v1/instance/rds/） */
 export function createRds(data: AliyunRdsConfig) {
-  return request.post("/api/v1/instance/rds/", {
-    ...data,
-    ak: { type: "aliyun", ...data.ak },
-  });
+  const payload: Record<string, unknown> = { ...data };
+  if (data.ak) payload.ak = { type: "aliyun", ...data.ak };
+  return request.post("/api/v1/instance/rds/", payload);
 }
 
 /** 更新 RDS 配置（PUT /api/v1/instance/rds/<id>/） */
@@ -165,6 +179,8 @@ export function detectRdsRegion(data: {
   db_type?: string;
   /** 编辑已有配置时传，后端复用库里的 AccessKey（Secret 不回显） */
   rds_id?: number;
+  /** 选择了已有 AccessKey 时传，后端复用其密钥 */
+  ak_id?: number;
   /** 当前表单里的地域，作为首个候选 */
   region_hint?: string;
   /** 实例连接地址，若其中带地域（xxx.mysql.cn-chengdu.rds.aliyuncs.com）可直接命中 */

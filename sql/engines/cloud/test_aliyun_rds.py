@@ -5,6 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from common.utils.aliyun_paging import page_window
+
 aliyun_sdk = types.ModuleType("common.utils.aliyun_sdk")
 aliyun_sdk.Aliyun = Mock(name="Aliyun")
 sys.modules["common.utils.aliyun_sdk"] = aliyun_sdk
@@ -26,11 +28,7 @@ from sql.engines.cloud.aliyun_rds import AliyunRDS
 )
 def test_page_window(limit, offset, page_size, page_number, window_start):
     """前端分页大小换算为阿里云合法的 30~100 页大小，并给出页内偏移"""
-    assert aliyun_rds._page_window(limit, offset) == (
-        page_size,
-        page_number,
-        window_start,
-    )
+    assert page_window(limit, offset) == (page_size, page_number, window_start)
 
 
 def _engine():
