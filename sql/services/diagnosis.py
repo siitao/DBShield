@@ -263,8 +263,199 @@ def _collect_aliyun_stats(instance, db_type, sql_hash, db_name=""):
     return {}
 
 
+# 明细回退：慢查统计是聚合数据（本地 summary 表由聚合任务产出，阿里云
+# DescribeSlowLogs 按天聚合且存在延迟），刚发生的慢 SQL 往往只存在于明细。
+# 从明细回退取样本 SQL 与基础指标，避免「明细页选中后立即诊断」报无样本记录。
+_DETAIL_TEXT_FIELD = {
+    "mysql": "sql_text",
+    "pgsql": "sql_text",
+    "mongo": "command_text",
+    "redis": "command_text",
+}
+
+_DETAIL_TIME_FIELD = {
+    "mysql": "query_time",  # 秒
+    "pgsql": "query_time",  # 秒
+    "mongo": "duration",  # 毫秒
+    "redis": "duration",  # 微秒
+}
+
+# (扫描行/文档字段, 返回行/文档字段)，None 表示该类型无此指标
+_DETAIL_ROWS_FIELD = {
+    "mysql": ("rows_examined", "rows_sent"),
+    "pgsql": (None, "rows_sent"),
+    "mongo": ("docs_examined", "docs_returned"),
+    "redis": (None, None),
+}
+
+# 阿里云明细接口可查窗口（与统计接口上限保持一致）
+_ALIYUN_DETAIL_WINDOW_DAYS = {"mysql": 30, "mongo": 7}
+
+
+def _percentile(values, percentile=95):
+    """线性插值百分位数（与聚合任务 _calculate_percentile 同口径）。"""
+    if not values:
+        return 0
+    ordered = sorted(values)
+    k = (len(ordered) - 1) * percentile / 100
+    lower, upper = int(k), min(int(k) + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (k - lower)
+
+
+def _collect_local_detail_stats(instance, db_type, sql_hash, db_name=""):
+    """本地明细表回退采集（统计表尚未聚合/已清理时）。"""
+    model = _DETAIL_MODEL_MAP.get(db_type)
+    text_field = _DETAIL_TEXT_FIELD.get(db_type)
+    time_field = _DETAIL_TIME_FIELD.get(db_type)
+    if not model or not text_field or not time_field:
+        return {}
+    qs = model.objects.filter(instance_id=instance.id, sql_hash=sql_hash)
+    if db_name and "db_name" in {f.name for f in model._meta.fields}:
+        qs = qs.filter(db_name=db_name)
+    rows = list(qs.order_by("-execution_start_time")[:1000])
+    if not rows and db_name:
+        # 前端传来的库名可能与落库口径不一致，去掉库名条件再兜底
+        rows = list(
+            model.objects.filter(instance_id=instance.id, sql_hash=sql_hash).order_by(
+                "-execution_start_time"
+            )[:1000]
+        )
+    if not rows:
+        return {}
+    sample_sql = ""
+    for row in rows:
+        sample_sql = str(getattr(row, text_field, "") or "")
+        if sample_sql:
+            break
+    if not sample_sql:
+        return {}
+    unit = _DIAG_TIME_UNIT.get(db_type, 1)
+    times = [float(getattr(row, time_field) or 0) * unit for row in rows]
+    stats = {
+        "sample_sql": sample_sql,
+        "fingerprint": sample_sql,
+        "db_name": db_name or (getattr(rows[0], "db_name", "") or ""),
+        "total_execution_counts": len(times),
+        "total_execution_times": round(sum(times), 3),
+        "query_time_avg": round(sum(times) / len(times), 3),
+        "query_time_p95": round(_percentile(times), 3),
+    }
+    examined_field, returned_field = _DETAIL_ROWS_FIELD.get(db_type, (None, None))
+    if examined_field:
+        stats["parse_total_row_counts"] = sum(
+            int(getattr(row, examined_field) or 0) for row in rows
+        )
+    if returned_field:
+        stats["return_total_row_counts"] = sum(
+            int(getattr(row, returned_field) or 0) for row in rows
+        )
+    if db_type == "mongo":
+        stats["collection_name"] = getattr(rows[0], "collection_name", "") or ""
+        stats["operation_type"] = getattr(rows[0], "operation_type", "") or ""
+        stats["has_sort"] = bool(getattr(rows[0], "has_sort", False))
+    return stats
+
+
+def _collect_aliyun_detail_stats(instance, db_type, sql_hash, db_name=""):
+    """阿里云 RDS 明细回退采集（DescribeSlowLogRecords）。"""
+    if db_type not in _ALIYUN_DETAIL_WINDOW_DAYS:
+        return {}
+    try:
+        if db_type == "mongo":
+            from sql.engines.cloud.aliyun_mongo import AliyunMongoEngine
+
+            engine = AliyunMongoEngine(instance=instance)
+        else:
+            engine = get_engine(instance=instance)
+        end_time = _dt.datetime.now().strftime("%Y-%m-%d")
+        start_time = (
+            _dt.datetime.now()
+            - _dt.timedelta(days=_ALIYUN_DETAIL_WINDOW_DAYS[db_type])
+        ).strftime("%Y-%m-%d")
+        result = engine.slowquery_review_history(
+            start_time, end_time, db_name, sql_hash, 100, 0
+        )
+        rows = result.get("rows") or []
+        if not rows and db_name:
+            # 库名过滤过严时去掉再取（指纹本身已足够定位）
+            result = engine.slowquery_review_history(
+                start_time, end_time, "", sql_hash, 100, 0
+            )
+            rows = result.get("rows") or []
+        if not rows:
+            return {}
+        # MySQL 服务端按 SQLHASH 过滤；Mongo 明细接口无指纹过滤，客户端再匹配一次
+        matched = [
+            row
+            for row in rows
+            if str(row.get("SQLId") or row.get("SQLHASH") or row.get("SQLHash") or "")
+            == str(sql_hash)
+        ] or rows
+        sample_sql = str(matched[0].get("SQLText") or "")
+        if not sample_sql:
+            return {}
+        if db_type == "mongo":
+            times = [float(row.get("QueryTimes") or 0) for row in matched]  # 毫秒
+            examined_field, returned_field = "DocsExamined", "ReturnRowCounts"
+        else:
+            # DescribeSlowLogRecords 的 QueryTimeMS 已是毫秒，QueryTimes 为秒
+            times = [
+                float(row.get("QueryTimeMS") or 0)
+                or float(row.get("QueryTimes") or 0) * 1000
+                for row in matched
+            ]
+            examined_field, returned_field = "ParseRowCounts", "ReturnRowCounts"
+        stats = {
+            "sample_sql": sample_sql[:4000],
+            "fingerprint": sample_sql[:4000],
+            "db_name": db_name or str(matched[0].get("DBName") or ""),
+            "total_execution_counts": len(times),
+            "total_execution_times": round(sum(times), 3),
+            "query_time_avg": round(sum(times) / len(times), 3),
+            "query_time_p95": round(_percentile(times), 3),
+            "parse_total_row_counts": sum(
+                int(row.get(examined_field) or 0) for row in matched
+            ),
+            "return_total_row_counts": sum(
+                int(row.get(returned_field) or 0) for row in matched
+            ),
+        }
+        if db_type == "mongo":
+            stats["collection_name"] = str(matched[0].get("TableName") or "")
+            stats["operation_type"] = _extract_mongo_op(sample_sql)
+            stats["has_sort"] = False
+        return stats
+    except Exception as e:
+        logger.warning(f"采集阿里云慢查明细失败: {e}")
+        return {}
+
+
 def _collect_stats(instance, db_type, sql_hash, db_name=""):
-    """采集慢查统计指标（时间字段统一换算为毫秒）"""
+    """采集慢查统计指标（时间字段统一换算为毫秒）。
+
+    慢查统计是聚合数据：本地 summary 表由聚合任务产出，阿里云
+    DescribeSlowLogs 按天聚合且存在延迟，刚发生的慢 SQL 可能只在明细里。
+    统计无样本时回退到明细采集，保证从「慢查明细」页触发的诊断可用。
+    """
+    stats = _collect_aggregate_stats(instance, db_type, sql_hash, db_name)
+    if stats.get("sample_sql") or stats.get("fingerprint"):
+        return stats
+    if _is_aliyun_rds(instance):
+        detail_stats = _collect_aliyun_detail_stats(
+            instance, db_type, sql_hash, db_name
+        )
+    else:
+        detail_stats = _collect_local_detail_stats(
+            instance, db_type, sql_hash, db_name
+        )
+    if detail_stats:
+        logger.info(f"慢查统计无指纹 {sql_hash}（聚合延迟或已清理），已回退明细采集")
+        return detail_stats
+    return stats
+
+
+def _collect_aggregate_stats(instance, db_type, sql_hash, db_name=""):
+    """采集聚合统计（本地 summary 表 / 阿里云 DescribeSlowLogs）。"""
     # 阿里云 RDS 无本地 summary 表，改走云侧慢日志统计接口
     if _is_aliyun_rds(instance):
         return _collect_aliyun_stats(instance, db_type, sql_hash, db_name)
@@ -714,8 +905,8 @@ def diagnose_slowquery_task(task_id):
         sample_sql = stats.get("sample_sql", "") or stats.get("fingerprint", "")
         if not sample_sql:
             raise ValueError(
-                "该慢查指纹在统计表中无样本记录（数据可能已过期清理），"
-                "请从「慢查统计」页选择行进行诊断"
+                "该慢查指纹在统计和明细中均无样本记录（数据可能已过期清理）；"
+                "若是刚发生的慢 SQL，统计聚合存在延迟，请稍后重试"
             )
         _set_progress("collecting_trend")
         trend_summary = _collect_trend(instance, db_type, sql_hash, days=14)
