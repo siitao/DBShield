@@ -72,8 +72,8 @@ const COL_LABEL_MAP: Record<AuditType, Record<string, string>> = {
     search_db: "数据库",
     sqllog: "SQL语句",
     effect_row: "影响行数",
-    cost_time: "耗时(ms)",
-    execute_time: "执行时间",
+    cost_time: "耗时(s)",
+    execute_time: "执行时间(s)",
     create_time: "查询时间",
   },
 };
