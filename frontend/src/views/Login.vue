@@ -562,13 +562,16 @@ function backToLogin() {
 /* ── 右侧表单区 ─────────────────────────────── */
 .form-pane {
   flex: 1;
+  min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 48px 32px;
 }
 
 .form-card {
-  width: 400px;
+  box-sizing: border-box;
+  width: 478px;
   max-width: 100%;
   padding: 42px 38px 26px;
   background: #fff;
@@ -781,12 +784,36 @@ function backToLogin() {
   }
 
   .form-card {
-    width: 420px;
+    width: 100%;
+    max-width: 420px;
     padding: 34px 28px 22px;
   }
 
   .card-brand {
     display: flex;
+  }
+}
+
+@media (max-width: 767px) {
+  .form-pane {
+    padding: 20px 14px;
+  }
+
+  .form-card {
+    padding: 26px 18px 18px;
+    border-radius: 14px;
+  }
+
+  .card-brand {
+    margin-bottom: 18px;
+  }
+
+  .card-head {
+    margin-bottom: 20px;
+
+    h2 {
+      font-size: 22px;
+    }
   }
 }
 </style>
