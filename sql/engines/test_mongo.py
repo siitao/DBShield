@@ -1131,6 +1131,14 @@ class TestParseQuerySentence:
         assert isinstance(qd["condition"], list)
         assert len(qd["condition"]) == 2
 
+    def test_find_with_hint_and_explain_verbosity(self, mongo_engine):
+        qd = mongo_engine.parse_query_sentence(
+            'db.test.find({"a":1}).hint("systemOrderId").explain("executionStats")'
+        )
+        assert qd["method"] == "find"
+        assert qd["hint"] == '"systemOrderId"'
+        assert qd["explain"] == '"executionStats"'
+
 
 # ====================== filter_sql ======================
 
@@ -1185,6 +1193,63 @@ class TestQueryCheck:
         sql = "db.test.find({}).limit(10)\n// db.test.findOne({})"
         result = mongo_engine.query_check(db_name="test_db", sql=sql)
         assert result["bad_query"] is False
+
+    def test_query_check_hint_and_explain_verbosity(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db",
+            sql='db.test.find({}).hint("systemOrderId").explain("executionStats")',
+        )
+        assert result["bad_query"] is False
+
+    def test_query_check_explain_prefix_count_with_hint(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db",
+            sql='explain db.test.count({"a":1}).hint("systemOrderId")',
+        )
+        assert result["bad_query"] is False
+        assert result["filtered_sql"].endswith('.hint("systemOrderId").explain()')
+
+    def test_query_check_count_explain_verbosity(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db",
+            sql='db.test.count({"a":1}).hint("systemOrderId").explain("executionStats")',
+        )
+        assert result["bad_query"] is False
+
+    def test_query_check_invalid_hint(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db", sql="db.test.find({}).hint(systemOrderId)"
+        )
+        assert result["bad_query"] is True
+        assert "hint" in result["msg"]
+
+    def test_query_check_invalid_explain_verbosity(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db", sql='db.test.find({}).explain("bad")'
+        )
+        assert result["bad_query"] is True
+        assert "explain" in result["msg"]
+
+    def test_query_check_hint_unsupported_method(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db", sql='db.test.distinct("name").hint("systemOrderId")'
+        )
+        assert result["bad_query"] is True
+        assert "hint" in result["msg"]
+
+    def test_query_check_explain_unsupported_method(self, mongo_engine):
+        mongo_engine.get_all_tables = MagicMock(return_value=MagicMock(rows=["test"]))
+        result = mongo_engine.query_check(
+            db_name="test_db", sql='db.test.distinct("name").explain()'
+        )
+        assert result["bad_query"] is True
+        assert "explain" in result["msg"]
 
 
 # ====================== query ======================
@@ -1321,6 +1386,165 @@ class TestQuery:
         assert result.column_list == ["explain"]
         assert len(result.rows) == 1
         assert "queryPlanner" in result.rows[0][0]
+
+    def test_query_find_with_hint(self, mongo_engine):
+        _, _, mock_coll = self._mock_query_collection(mongo_engine)
+        find_result = MagicMock()
+        mock_coll.find.return_value = find_result
+        find_result.limit.return_value.hint.return_value = [{"a": 1}]
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql='db.test.find({"a":1}).hint("systemOrderId")',
+            limit_num=10,
+        )
+        assert result.error is None
+        find_result.limit.assert_called_once_with(10)
+        find_result.limit.return_value.hint.assert_called_once_with("systemOrderId")
+
+    def test_query_find_explain_with_hint_default_verbosity(self, mongo_engine):
+        _, _, mock_coll = self._mock_query_collection(mongo_engine)
+        mock_coll.find.return_value.hint.return_value.explain.return_value = {
+            "queryPlanner": {"stage": "IXSCAN"},
+            "serverInfo": {},
+            "ok": 1,
+        }
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql='db.test.find({"a":1}).hint("systemOrderId").explain()',
+            limit_num=10,
+        )
+        assert result.error is None
+        assert result.column_list == ["explain"]
+        mock_coll.find.return_value.hint.assert_called_once_with("systemOrderId")
+        mock_coll.find.return_value.hint.return_value.explain.assert_called_once_with()
+
+    def test_query_find_explain_with_verbosity_uses_command(self, mongo_engine):
+        _, mock_db, _ = self._mock_query_collection(mongo_engine)
+        mock_db.command.return_value = {
+            "queryPlanner": {"stage": "IXSCAN"},
+            "executionStats": {"nReturned": 1},
+            "serverInfo": {},
+            "ok": 1,
+        }
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql=(
+                'db.test.find({"a":1},{"a":1}).sort({"a":1}).skip(2).limit(5)'
+                '.hint("systemOrderId").explain("executionStats")'
+            ),
+            limit_num=100,
+        )
+        assert result.error is None
+        assert result.column_list == ["explain"]
+        mock_db.command.assert_called_once_with(
+            {
+                "explain": {
+                    "find": "test",
+                    "filter": {"a": 1},
+                    "projection": {"a": 1},
+                    "sort": {"a": 1},
+                    "skip": 2,
+                    "limit": 5,
+                    "hint": "systemOrderId",
+                },
+                "verbosity": "executionStats",
+            }
+        )
+
+    def test_query_count_with_hint(self, mongo_engine):
+        _, _, mock_coll = self._mock_query_collection(mongo_engine)
+        mock_coll.count_documents.return_value = 7
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql='db.test.count({"a":1}).hint("systemOrderId")',
+            limit_num=10,
+        )
+        assert result.error is None
+        assert result.column_list == ["count"]
+        mock_coll.count_documents.assert_called_once_with(
+            {"a": 1}, hint="systemOrderId"
+        )
+
+    def test_query_countDocuments_with_hint(self, mongo_engine):
+        _, _, mock_coll = self._mock_query_collection(mongo_engine)
+        mock_coll.count_documents.return_value = 2
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql='db.test.countDocuments({"a":1},{"limit":2}).hint("systemOrderId")',
+            limit_num=10,
+        )
+        assert result.error is None
+        mock_coll.count_documents.assert_called_once_with(
+            {"a": 1}, limit=2, hint="systemOrderId"
+        )
+
+    def test_query_count_explain_with_hint_and_verbosity(self, mongo_engine):
+        _, mock_db, _ = self._mock_query_collection(mongo_engine)
+        mock_db.command.return_value = {
+            "queryPlanner": {"winningPlan": {"stage": "COUNT_SCAN"}},
+            "executionStats": {"nReturned": 1},
+            "serverInfo": {},
+            "ok": 1,
+        }
+
+        result = mongo_engine.query(
+            db_name="test_db",
+            sql=(
+                'db.test.count({"tenantId":1,"orderStatus":{"$in":["A","B"]}})'
+                '.hint("systemOrderId").explain("executionStats")'
+            ),
+            limit_num=10,
+        )
+        assert result.error is None
+        assert result.column_list == ["explain"]
+        mock_db.command.assert_called_once_with(
+            {
+                "explain": {
+                    "count": "test",
+                    "query": {"tenantId": 1, "orderStatus": {"$in": ["A", "B"]}},
+                    "hint": "systemOrderId",
+                },
+                "verbosity": "executionStats",
+            }
+        )
+
+    def test_query_count_explain_default_verbosity(self, mongo_engine):
+        _, mock_db, _ = self._mock_query_collection(mongo_engine)
+        mock_db.command.return_value = {"queryPlanner": {}, "ok": 1}
+
+        result = mongo_engine.query(
+            db_name="test_db", sql='db.test.count({"a":1}).explain()', limit_num=10
+        )
+        assert result.error is None
+        mock_db.command.assert_called_once_with(
+            {"explain": {"count": "test", "query": {"a": 1}}}
+        )
+
+    def test_query_invalid_verbosity_returns_error(self, mongo_engine):
+        result = mongo_engine.query(
+            db_name="test_db", sql='db.test.find({}).explain("bad")', limit_num=10
+        )
+        assert result.error
+        assert "explain" in result.error
+
+    def test_query_invalid_hint_returns_error(self, mongo_engine):
+        result = mongo_engine.query(
+            db_name="test_db", sql="db.test.find({}).hint(systemOrderId)", limit_num=10
+        )
+        assert result.error
+        assert "hint" in result.error
+
+    def test_query_explain_unsupported_method_returns_error(self, mongo_engine):
+        result = mongo_engine.query(
+            db_name="test_db", sql='db.test.distinct("name").explain()', limit_num=10
+        )
+        assert result.error
+        assert "explain" in result.error
 
     def test_query_getIndexes(self, mongo_engine):
         _, _, mock_coll = self._mock_query_collection(mongo_engine)

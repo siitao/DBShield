@@ -23,6 +23,13 @@ from common.config import SysConfig
 
 logger = logging.getLogger("default")
 
+# MongoDB explain 命令支持的 verbosity 级别
+_MONGO_EXPLAIN_VERBOSITY_CHOICES = {
+    "queryPlanner",
+    "executionStats",
+    "allPlansExecution",
+}
+
 
 def _sanitize_mongo_doc(doc):
     """递归将 MongoDB 文档中的 Binary 等不可 JSON 序列化的类型转为 Python 原生类型。"""
@@ -339,6 +346,10 @@ class MongoEngine(EngineBase):
     error = None
     warning = None
     methodStr = None
+    # hint 适用的查询方法（pymongo 中 find / count_documents 支持 hint）
+    _HINT_SUPPORTED_METHODS = {"find", "count", "countDocuments"}
+    # explain 适用的查询方法（count 通过 explain 命令执行）
+    _EXPLAIN_SUPPORTED_METHODS = {"find", "count"}
 
     def test_connection(self):
         return self.get_all_databases()
@@ -1444,6 +1455,34 @@ class MongoEngine(EngineBase):
         if query_dict:
             return query_dict
 
+    @staticmethod
+    def _parse_hint_arg(raw):
+        """解析链式 .hint(...) 参数：仅支持索引名字符串"""
+        raw = (raw or "").strip()
+        if not raw:
+            raise ValueError('hint 参数不能为空，例如 .hint("systemOrderId")')
+        if not (len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'")):
+            raise ValueError('hint 参数仅支持索引名字符串，例如 .hint("systemOrderId")')
+        value = raw[1:-1].strip()
+        if not value:
+            raise ValueError('hint 参数不能为空，例如 .hint("systemOrderId")')
+        return value
+
+    @staticmethod
+    def _parse_explain_verbosity(raw):
+        """解析 .explain(...) 参数；空参数返回 None（沿用 MongoDB 默认 allPlansExecution）"""
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        value = raw
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1].strip()
+        if value not in _MONGO_EXPLAIN_VERBOSITY_CHOICES:
+            raise ValueError(
+                "explain 级别仅支持 queryPlanner / executionStats / allPlansExecution"
+            )
+        return value
+
     def filter_sql(self, sql="", limit_num=0):
         """给查询语句改写语句, 返回修改后的语句"""
         sql = sql.split(";")[0].strip()
@@ -1473,6 +1512,21 @@ class MongoEngine(EngineBase):
                 result["msg"] += "错误：对不起，只支持查询相关方法"
                 result["bad_query"] = True
                 return result
+            try:
+                if "hint" in query_dict:
+                    self._parse_hint_arg(query_dict.get("hint"))
+                    if query_dict.get("method") not in self._HINT_SUPPORTED_METHODS:
+                        raise ValueError(
+                            "hint 仅支持 find / count / countDocuments 查询"
+                        )
+                if "explain" in query_dict:
+                    self._parse_explain_verbosity(query_dict.get("explain"))
+                    if query_dict.get("method") not in self._EXPLAIN_SUPPORTED_METHODS:
+                        raise ValueError("仅支持对 find / count 查询执行 explain")
+            except ValueError as exc:
+                result["msg"] += f"错误：{exc}"
+                result["bad_query"] = True
+                return result
             collection_name = query_dict["collection"]
             collection_names = self.get_all_tables(db_name).rows
             is_in = collection_name in collection_names  # 检查表是否存在
@@ -1495,7 +1549,7 @@ class MongoEngine(EngineBase):
         "index_information",
     }
     # cursor 链式方法白名单
-    _CURSOR_CHAIN_WHITELIST = {"sort", "limit", "skip", "explain"}
+    _CURSOR_CHAIN_WHITELIST = {"sort", "limit", "skip", "hint", "explain"}
 
     def query(self, db_name=None, sql="", limit_num=0, close_conn=True, **kwargs):
         """执行查询"""
@@ -1511,6 +1565,25 @@ class MongoEngine(EngineBase):
         method = query_dict.get("method", "")
         projection = None
 
+        # 解析并校验 hint / explain 参数，非法参数直接返回错误不进入执行
+        hint = None
+        explain_command = None
+        explain_verbosity = None
+        try:
+            if "hint" in query_dict:
+                hint = self._parse_hint_arg(query_dict.get("hint"))
+                if method not in self._HINT_SUPPORTED_METHODS:
+                    raise ValueError("hint 仅支持 find / count / countDocuments 查询")
+            if "explain" in query_dict:
+                explain_verbosity = self._parse_explain_verbosity(
+                    query_dict.get("explain")
+                )
+                if method not in self._EXPLAIN_SUPPORTED_METHODS:
+                    raise ValueError("仅支持对 find / count 查询执行 explain")
+        except ValueError as e:
+            result_set.error = str(e)
+            return result_set
+
         # ---- 构造调用计划（替代旧版 eval 字符串拼接）----
         # 旧实现把 "collection.<method>(...)" 拼成字符串后 eval——method 来自用户
         # 输入，属于注入面。现改为「白名单方法名 + 已解析参数」的结构化调用。
@@ -1525,20 +1598,56 @@ class MongoEngine(EngineBase):
                 base_fn = ("find", (condition, projection), {})
             else:
                 base_fn = ("find", (condition,), {})
-            if "limit" not in query_dict and "explain" not in query_dict:
+            if "explain" in query_dict and explain_verbosity is not None:
+                # pymongo Cursor.explain() 不支持传 verbosity，显式级别走 explain 命令
+                find_cmd = {"find": collection_name, "filter": condition}
+                if projection is not None:
+                    find_cmd["projection"] = projection
+                if query_dict.get("sort"):
+                    find_cmd["sort"] = de.decode(query_dict["sort"])
+                if query_dict.get("skip"):
+                    find_cmd["skip"] = int(query_dict["skip"])
+                if query_dict.get("limit"):
+                    query_limit = int(query_dict["limit"])
+                    find_cmd["limit"] = (
+                        min(limit_num, query_limit) if query_limit else limit_num
+                    )
+                if hint:
+                    find_cmd["hint"] = hint
+                explain_command = {
+                    "explain": find_cmd,
+                    "verbosity": explain_verbosity,
+                }
+            elif "limit" not in query_dict and "explain" not in query_dict:
                 chain.append(("limit", (limit_num,)))
         elif method == "aggregate":
             condition = query_dict["condition"]
             # 给aggregate查询加limit行数限制，防止返回结果过多导致dbshield挂掉
             condition.append({"$limit": limit_num})
             base_fn = ("aggregate", (condition,), {})
+        elif method == "count" and "explain" in query_dict:
+            condition = (
+                de.decode(query_dict["condition"])
+                if query_dict.get("condition")
+                else {}
+            )
+            count_cmd = {"count": collection_name, "query": condition or {}}
+            if hint:
+                count_cmd["hint"] = hint
+            explain_command = {"explain": count_cmd}
+            if explain_verbosity is not None:
+                explain_command["verbosity"] = explain_verbosity
         elif method == "count":
             condition = (
                 de.decode(query_dict["condition"])
                 if query_dict.get("condition")
                 else {}
             )
-            base_fn = ("count_documents", ((condition or {}),), {})
+            base_fn = (
+                "count_documents",
+                ((condition or {}),),
+                {"hint": hint} if hint else {},
+            )
         elif method == "index_information":
             base_fn = ("index_information", (), {})
         elif method == "findOne":
@@ -1555,14 +1664,12 @@ class MongoEngine(EngineBase):
             countdoc_filter = (
                 de.decode(query_dict.get("countDocuments_filter", "{}")) or {}
             )
+            countdoc_kwargs = {}
             if "countDocuments_options" in query_dict:
-                base_fn = (
-                    "count_documents",
-                    (countdoc_filter,),
-                    de.decode(query_dict["countDocuments_options"]) or {},
-                )
-            else:
-                base_fn = ("count_documents", (countdoc_filter,), {})
+                countdoc_kwargs = de.decode(query_dict["countDocuments_options"]) or {}
+            if hint:
+                countdoc_kwargs = {**countdoc_kwargs, "hint": hint}
+            base_fn = ("count_documents", (countdoc_filter,), countdoc_kwargs)
         elif method == "distinct":
             distinct_parts = self.__split_args(query_dict.get("distinct_args", "")) or [
                 ""
@@ -1582,20 +1689,26 @@ class MongoEngine(EngineBase):
             # 与旧版行为一致地落入 except：未识别的方法不给执行
             base_fn = None
 
-        # 链式子句（原顺序 sort → limit → skip → explain）
-        if "sort" in query_dict and query_dict["sort"]:
-            sorting = [(k, v) for k, v in de.decode(query_dict["sort"]).items()]
-            chain.append(("sort", (sorting,)))
-        if "limit" in query_dict and query_dict["limit"]:
-            query_limit = int(query_dict["limit"])
-            chain.append(
-                ("limit", (min(limit_num, query_limit) if query_limit else limit_num,))
-            )
-        if "skip" in query_dict and query_dict["skip"]:
-            query_skip = int(query_dict["skip"])
-            chain.append(("skip", (query_skip,)))
-        if "explain" in query_dict:
-            chain.append(("explain", ()))
+        # 链式子句（原顺序 sort → limit → skip → hint → explain）
+        if explain_command is None:
+            if "sort" in query_dict and query_dict["sort"]:
+                sorting = [(k, v) for k, v in de.decode(query_dict["sort"]).items()]
+                chain.append(("sort", (sorting,)))
+            if "limit" in query_dict and query_dict["limit"]:
+                query_limit = int(query_dict["limit"])
+                chain.append(
+                    (
+                        "limit",
+                        (min(limit_num, query_limit) if query_limit else limit_num,),
+                    )
+                )
+            if "skip" in query_dict and query_dict["skip"]:
+                query_skip = int(query_dict["skip"])
+                chain.append(("skip", (query_skip,)))
+            if hint and method == "find":
+                chain.append(("hint", (hint,)))
+            if "explain" in query_dict:
+                chain.append(("explain", ()))
 
         try:
             conn = self.get_connection()
@@ -1604,7 +1717,9 @@ class MongoEngine(EngineBase):
 
             # 执行语句（方法名过白名单后才可调用）
             logger.debug(f"mongo query: method={method}, base={base_fn}, chain={chain}")
-            if db_command is not None:
+            if explain_command is not None:
+                cursor = db.command(explain_command)
+            elif db_command is not None:
                 cursor = db.command(db_command[0], db_command[1])
             elif base_fn is None:
                 raise ValueError(f"不支持的查询方法: {method!r}")
@@ -1620,15 +1735,15 @@ class MongoEngine(EngineBase):
 
             columns = []
             rows = []
-            if "count" in query_dict:
-                columns.append("count")
-                rows.append({"count": cursor})
-            elif "explain" in query_dict:  # 生成执行计划数据
+            if "explain" in query_dict:  # 生成执行计划数据
                 columns.append("explain")
                 cursor = json.loads(json_util.dumps(cursor))  # bson转换成json
                 for k, v in cursor.items():
                     if k not in ("serverInfo", "ok"):
                         rows.append({k: v})
+            elif "count" in query_dict:
+                columns.append("count")
+                rows.append({"count": cursor})
             elif method == "index_information":  # 生成返回索引数据
                 columns.append("index_list")
                 for k, v in cursor.items():
