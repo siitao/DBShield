@@ -9,6 +9,7 @@ export interface InstanceRow {
   host: string;
   port: number;
   user: string;
+  direct_connection?: boolean;
   db_name?: string;
   charset?: string;
   [key: string]: unknown;
@@ -91,6 +92,7 @@ export interface InstanceForm {
   password?: string;
   is_ssl?: boolean;
   verify_ssl?: boolean;
+  direct_connection?: boolean;
   db_name?: string;
   show_db_name_regex?: string;
   denied_db_name_regex?: string;

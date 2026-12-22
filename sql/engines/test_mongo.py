@@ -627,6 +627,18 @@ class TestGetMaster:
         assert mongo_engine.port == 27017
         mongo_engine.get_connection.assert_not_called()
 
+    def test_get_master_skips_direct_connection(self, mongo_engine):
+        """直连模式下不能用复制集通告的内网主节点地址覆盖用户填写的可达地址"""
+        mongo_engine.instance.direct_connection = True
+        mongo_engine.host = "47.108.156.176"
+        mongo_engine.port = 3717
+        mongo_engine.get_connection = MagicMock()
+
+        mongo_engine.get_master()
+        assert mongo_engine.host == "47.108.156.176"
+        assert mongo_engine.port == 3717
+        mongo_engine.get_connection.assert_not_called()
+
 
 # ====================== get_slave ======================
 
@@ -685,6 +697,19 @@ class TestGetSlave:
         assert result is False
         assert mongo_engine.host == "h1:27017,h2:27017,h3:27017"
         assert mongo_engine.port == 27017
+        mongo_engine.get_connection.assert_not_called()
+
+    def test_get_slave_skips_direct_connection(self, mongo_engine):
+        """直连模式不切换到复制集通告的从节点地址"""
+        mongo_engine.instance.direct_connection = True
+        mongo_engine.host = "47.108.156.176"
+        mongo_engine.port = 3717
+        mongo_engine.get_connection = MagicMock()
+
+        result = mongo_engine.get_slave()
+        assert result is False
+        assert mongo_engine.host == "47.108.156.176"
+        assert mongo_engine.port == 3717
         mongo_engine.get_connection.assert_not_called()
 
 
@@ -889,6 +914,40 @@ class TestGetConnection:
             == "172.30.82.7:3717,172.30.82.8:3717,172.30.82.5:3717"
         )
         assert kwargs["port"] == 3717
+
+    @patch("sql.engines.mongo.pymongo.MongoClient")
+    def test_get_connection_direct_connection(self, mock_client, mongo_engine):
+        """直连模式：只连单个节点，不自动发现复制集成员"""
+        mongo_engine.instance.direct_connection = True
+        mongo_engine.host = "47.108.156.176"
+        mongo_engine.port = 3717
+        mock_client.return_value = MagicMock()
+        mongo_engine.get_connection("test_db")
+        _, kwargs = mock_client.call_args
+        assert kwargs["host"] == "47.108.156.176"
+        assert kwargs["port"] == 3717
+        assert kwargs["directConnection"] is True
+        assert kwargs["readPreference"] == "secondaryPreferred"
+
+    @patch("sql.engines.mongo.pymongo.MongoClient")
+    def test_get_connection_direct_connection_rejects_seed_list(
+        self, mock_client, mongo_engine
+    ):
+        """直连模式不允许配置多个种子节点（pymongo 会直接报配置错误）"""
+        mongo_engine.instance.direct_connection = True
+        mongo_engine.host = "h1:3717, h2:3717"
+        with pytest.raises(ValueError, match="直连模式仅支持单个节点地址"):
+            mongo_engine.get_connection("test_db")
+        mock_client.assert_not_called()
+
+    @patch("sql.engines.mongo.pymongo.MongoClient")
+    def test_get_connection_default_not_direct(self, mock_client, mongo_engine):
+        """默认不启用直连，保持复制集自动发现行为"""
+        mock_client.return_value = MagicMock()
+        mongo_engine.get_connection("test_db")
+        _, kwargs = mock_client.call_args
+        assert "directConnection" not in kwargs
+        assert "readPreference" not in kwargs
 
 
 class TestClose:

@@ -194,6 +194,7 @@ class InstanceTestConnection(views.APIView):
             password=password,
             is_ssl=bool(request.data.get("is_ssl", False)),
             verify_ssl=bool(request.data.get("verify_ssl", True)),
+            direct_connection=bool(request.data.get("direct_connection", False)),
             db_name=request.data.get("db_name") or "",
             charset=request.data.get("charset") or "",
             service_name=request.data.get("service_name") or "",

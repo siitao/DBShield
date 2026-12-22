@@ -135,6 +135,7 @@ const form = reactive<InstanceForm>({
   password: "",
   is_ssl: false,
   verify_ssl: true,
+  direct_connection: false,
   db_name: "",
   show_db_name_regex: "",
   denied_db_name_regex: "",
@@ -200,6 +201,7 @@ function resetForm() {
     password: "",
     is_ssl: false,
     verify_ssl: true,
+    direct_connection: false,
     db_name: "",
     show_db_name_regex: "",
     denied_db_name_regex: "",
@@ -268,6 +270,7 @@ async function openEdit(row: InstanceRow) {
     password: "", // 编辑时密码留空表示不改
     is_ssl: (row.is_ssl as boolean) ?? false,
     verify_ssl: (row.verify_ssl as boolean) ?? true,
+    direct_connection: (row.direct_connection as boolean) ?? false,
     db_name: row.db_name || "",
     show_db_name_regex: (row.show_db_name_regex as string) || "",
     denied_db_name_regex: (row.denied_db_name_regex as string) || "",
@@ -575,7 +578,9 @@ onMounted(() => {
               <el-input
                 v-model="form.host"
                 :placeholder="
-                  form.db_type === 'mongo' ? '复制集可填 h1:3717,h2:3717,h3:3717' : ''
+                  form.db_type === 'mongo'
+                    ? '复制集可填 h1:3717,h2:3717,h3:3717；公网映射单节点可开启直连模式'
+                    : ''
                 "
               />
             </el-form-item>
@@ -583,6 +588,17 @@ onMounted(() => {
           <el-col :span="12">
             <el-form-item label="端口">
               <el-input-number v-model="form.port" :min="0" :max="65535" controls-position="right" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col v-if="form.db_type === 'mongo'" :span="12">
+            <el-form-item label="直连模式">
+              <el-switch v-model="form.direct_connection" />
+              <span
+                title="仅直连当前填写的单个节点，不自动发现复制集其他成员；适用于复制集节点通告内网地址、只能通过公网映射地址访问的场景（直连从节点时仅支持只读查询）"
+                style="margin-left: 8px; font-size: 12px; color: var(--el-text-color-secondary); cursor: help"
+              >
+                仅直连当前节点（不自动发现复制集成员）
+              </span>
             </el-form-item>
           </el-col>
           <el-col :span="12">

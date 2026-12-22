@@ -57,11 +57,17 @@ class MongoSlowQueryCollector(BaseSlowQueryCollector):
         """
         import pymongo
 
+        host = self._normalize_host(self.instance.host)
         options = {
-            "host": self._normalize_host(self.instance.host),
+            "host": host,
             "port": self.instance.port,
             "serverSelectionTimeoutMS": 5000,
         }
+        if getattr(self.instance, "direct_connection", False) is True:
+            if "," in host:
+                raise ValueError("直连模式仅支持单个节点地址，不支持逗号分隔的多个种子节点")
+            options["directConnection"] = True
+            options["readPreference"] = "secondaryPreferred"
         # 与 MongoEngine.get_connection 保持一致的认证方式
         user, password = self.instance.get_username_password()
         if user:

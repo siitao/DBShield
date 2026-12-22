@@ -354,11 +354,16 @@ class MongoEngine(EngineBase):
     def test_connection(self):
         return self.get_all_databases()
 
+    def _direct_connection_enabled(self):
+        """实例是否启用单节点直连模式（directConnection=true）"""
+        return getattr(self.instance, "direct_connection", False) is True
+
     def get_master(self):
         """获得主节点的port和host"""
         # 复制集种子列表：pymongo 会自动发现主节点并把写操作路由到主库，
         # 这里不能回写单节点，否则会丢失其余种子、切换后再次连不上
-        if "," in self.host:
+        # 直连模式：节点地址就是用户填写的可达地址，不能被通告的内网主节点地址覆盖
+        if "," in self.host or self._direct_connection_enabled():
             return
         try:
             conn = self.get_connection()
@@ -378,7 +383,8 @@ class MongoEngine(EngineBase):
     def get_slave(self):
         """获得从节点的port和host"""
         # 复制集种子列表：连接由 pymongo 统一维护，不能改成单个从节点
-        if "," in self.host:
+        # 直连模式：不切换到复制集通告的其它节点地址
+        if "," in self.host or self._direct_connection_enabled():
             return False
         try:
             conn = self.get_connection()
@@ -1219,10 +1225,11 @@ class MongoEngine(EngineBase):
         if self.conn:
             return self.conn
         auth_db = self.instance.db_name or "admin"
+        host = _normalize_mongo_host(self.host)
 
         options = {
             # host 支持逗号分隔的复制集种子节点，pymongo 会按种子列表发现主节点
-            "host": _normalize_mongo_host(self.host),
+            "host": host,
             "port": self.port,
             "username": self.user,
             "password": self.password,
@@ -1230,6 +1237,14 @@ class MongoEngine(EngineBase):
             "connect": True,
             "connectTimeoutMS": 10000,
         }
+
+        if self._direct_connection_enabled():
+            if "," in host:
+                raise ValueError("直连模式仅支持单个节点地址，不支持逗号分隔的多个种子节点")
+            # 只连当前节点，避免被复制集通告的内网地址带偏（公网映射/端口转发场景）
+            options["directConnection"] = True
+            # 直连从节点时允许只读查询；直连主节点时仍然优先主节点
+            options["readPreference"] = "secondaryPreferred"
 
         # only set TLS options while the instance enabled the TLS, to avoid
         # tlsInsecure option being set but the instance is not enabled the TLS

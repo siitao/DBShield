@@ -227,6 +227,15 @@ class Instance(models.Model, PasswordMixin):
     )
     is_ssl = models.BooleanField("是否启用SSL", default=False)
     verify_ssl = models.BooleanField("是否验证服务端SSL证书", default=True)
+    direct_connection = models.BooleanField(
+        "直连模式",
+        default=False,
+        help_text=(
+            "MongoDB 专用：仅直连当前填写的单个节点（directConnection=true），"
+            "不自动发现复制集其他成员。适用于复制集节点通告内网地址、"
+            "只能通过公网映射地址访问的场景；直连从节点时仅支持只读查询。"
+        ),
+    )
     db_name = models.CharField("数据库", max_length=64, default="", blank=True)
     show_db_name_regex = models.CharField(
         "显示的数据库列表正则",

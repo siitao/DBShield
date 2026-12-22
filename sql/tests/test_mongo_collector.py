@@ -6,6 +6,8 @@
 """
 from unittest.mock import patch
 
+import pytest
+
 from sql.collectors.mongo_collector import MongoSlowQueryCollector
 
 
@@ -20,6 +22,7 @@ class FakeMongoInstance:
     password = "p@ss"
     is_ssl = False
     verify_ssl = True
+    direct_connection = False
 
     def get_username_password(self):
         return self.user, self.password
@@ -74,3 +77,25 @@ def test_tls_options(mock_client):
     _, kwargs = mock_client.call_args
     assert kwargs["tls"] is True
     assert kwargs["tlsInsecure"] is True
+
+
+@patch("pymongo.MongoClient")
+def test_direct_connection_options(mock_client):
+    instance = FakeMongoInstance()
+    instance.host = "47.108.156.176"
+    instance.direct_connection = True
+    _collector(instance)._get_mongo_client()
+
+    _, kwargs = mock_client.call_args
+    assert kwargs["host"] == "47.108.156.176"
+    assert kwargs["directConnection"] is True
+    assert kwargs["readPreference"] == "secondaryPreferred"
+
+
+@patch("pymongo.MongoClient")
+def test_direct_connection_rejects_seed_list(mock_client):
+    instance = FakeMongoInstance()
+    instance.direct_connection = True
+    with pytest.raises(ValueError, match="直连模式仅支持单个节点地址"):
+        _collector(instance)._get_mongo_client()
+    mock_client.assert_not_called()

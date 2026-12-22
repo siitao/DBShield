@@ -522,6 +522,29 @@ class TestInstance(APITestCase):
         self.assertEqual(instance.password, "p")
 
     @patch("sql_api.api_instance.engine_map")
+    def test_test_connection_passes_direct_connection(self, mock_engine_map):
+        """测试连接：Mongo 直连模式开关透传给实例（测试连接不落库）"""
+        engine = MagicMock()
+        engine.test_connection.return_value = ResultSet(rows=(["1"],))
+        engine_cls = MagicMock(return_value=engine)
+        mock_engine_map.get.return_value = engine_cls
+
+        r = self.client.post(
+            "/api/v1/instance/test_connection/",
+            {
+                "db_type": "mongo",
+                "host": "47.108.156.176",
+                "port": 3717,
+                "direct_connection": True,
+            },
+            format="json",
+        )
+        self.assertEqual(r.status_code, status.HTTP_200_OK)
+        self.assertEqual(r.json()["status"], 0)
+        instance = engine_cls.call_args.kwargs["instance"]
+        self.assertTrue(instance.direct_connection)
+
+    @patch("sql_api.api_instance.engine_map")
     def test_test_connection_result_error(self, mock_engine_map):
         """测试连接失败：ResultSet.error 返回给前端"""
         result = ResultSet()
