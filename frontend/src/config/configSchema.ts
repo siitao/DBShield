@@ -83,6 +83,7 @@ export const CONFIG_FIELDS: ConfigField[] = [
   { key: "auto_review_time_range", label: "自动审批时间段", type: "timerange", section: "功能模块配置", subsection: "SQL上线", desc: "如 22:00-07:00，支持跨天；留空表示全天自动审批（按服务器时间）", showWhen: { key: "auto_review", value: true } },
   { key: "auto_review_tag", label: "自动审批实例标签", type: "multiselect", section: "功能模块配置", subsection: "SQL上线", dynamic: "tags", showWhen: { key: "auto_review", value: true } },
   { key: "auto_review_db_type", label: "自动审批数据库类型", type: "multiselect", section: "功能模块配置", subsection: "SQL上线", options: DB_TYPES.map((t) => ({ value: t, label: t })), showWhen: { key: "auto_review", value: true } },
+  { key: "auto_review_db_names", label: "自动审批白名单库", type: "text", section: "功能模块配置", subsection: "SQL上线", desc: "仅白名单命中的库可自动审批；支持 库名 或 实例名:库名，多个用逗号分隔，留空不限制（仍需满足数据库类型、实例标签等条件）", showWhen: { key: "auto_review", value: true } },
   { key: "auto_review_regex", label: "自动审批过滤正则", type: "text", section: "功能模块配置", subsection: "SQL上线", desc: "匹配的语句需要人工审批", showWhen: { key: "auto_review", value: true } },
   { key: "auto_review_max_update_rows", label: "最大更新行数", type: "number", section: "功能模块配置", subsection: "SQL上线", desc: "自动审批允许的最大更新行数", showWhen: { key: "auto_review", value: true } },
   { key: "manual", label: "手工执行确认", type: "boolean", section: "功能模块配置", subsection: "SQL上线", desc: "是否开启SQL上线手工执行确认" },

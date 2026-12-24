@@ -156,6 +156,34 @@ def in_auto_review_time_range(
     return current_minutes >= start or current_minutes < end
 
 
+def match_auto_review_db_whitelist(whitelist, instance_name, db_name) -> bool:
+    """判断工单是否命中自动审批库白名单。
+
+    留空表示不限制库；配置后支持「库名」或「实例名:库名」，多个条目用
+    逗号/分号/换行分隔，精确匹配。配置了白名单但未命中时走人工审批。
+    """
+    entries = [
+        item.strip()
+        for item in re.split(r"[,，;；\n\r]+", str(whitelist or ""))
+        if item.strip()
+    ]
+    if not entries:
+        return True
+    target_db = (db_name or "").strip()
+    target_instance = (instance_name or "").strip()
+    for entry in entries:
+        if ":" in entry:
+            entry_instance, entry_db = entry.split(":", 1)
+            if (
+                entry_instance.strip() == target_instance
+                and entry_db.strip() == target_db
+            ):
+                return True
+        elif entry == target_db:
+            return True
+    return False
+
+
 # 列出审核工单中不同状态的合法操作
 SUPPORTED_OPERATION_GRID = {
     WorkflowStatus.WAITING.value: [
@@ -293,6 +321,13 @@ class AuditV2:
         if not self.workflow.instance.instance_tag.filter(
             tag_code__in=auto_review_tags
         ).exists():
+            return False
+        # 可选库白名单：配置后仅白名单命中的实例/库允许自动审批
+        if not match_auto_review_db_whitelist(
+            self.sys_config.get("auto_review_db_names", ""),
+            self.workflow.instance.instance_name,
+            self.workflow.db_name,
+        ):
             return False
 
         # 获取正则表达式

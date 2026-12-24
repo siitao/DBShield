@@ -32,6 +32,7 @@ from sql.utils.workflow_audit import (
     ReviewInfo,
     get_auditor,
     in_auto_review_time_range,
+    match_auto_review_db_whitelist,
 )
 from sql.models import WorkflowAuditDetail
 from unittest.mock import patch, MagicMock
@@ -514,6 +515,87 @@ def test_auto_review_not_applicable(
     audit.sys_config.set("auto_review_max_update_rows", 1000)
     # 全部条件满足, 自动审核通过
     assert audit.is_auto_review() is True
+
+
+@pytest.mark.parametrize(
+    "whitelist,instance_name,db_name,expected",
+    [
+        # 留空或只有分隔符：不限制库
+        ("", "some_ins", "some_db", True),
+        ("  ", "some_ins", "some_db", True),
+        (" , ，;", "some_ins", "some_db", True),
+        # 仅库名：任意实例同名库命中
+        ("some_db", "some_ins", "some_db", True),
+        ("other_db", "some_ins", "some_db", False),
+        # 实例名:库名：必须实例和库同时匹配
+        ("some_ins:some_db", "some_ins", "some_db", True),
+        ("other_ins:some_db", "some_ins", "some_db", False),
+        ("some_ins:other_db", "some_ins", "some_db", False),
+        # 多条目：逗号/中文逗号/分号/换行均可
+        ("other_db, some_db", "some_ins", "some_db", True),
+        ("other_ins:other_db，some_ins:some_db", "some_ins", "some_db", True),
+        ("other_db;some_db", "some_ins", "some_db", True),
+        ("other_db\n some_ins:some_db\r\n", "some_ins", "some_db", True),
+    ],
+)
+def test_match_auto_review_db_whitelist(
+    whitelist, instance_name, db_name, expected
+):
+    assert (
+        match_auto_review_db_whitelist(whitelist, instance_name, db_name) is expected
+    )
+
+
+def test_auto_review_db_whitelist(
+    db_instance, sql_workflow, instance_tag, setup_sys_config
+):
+    """auto_review_db_names 可把自动审批限定到指定库，且不绕过正则/标签等条件"""
+    sql_workflow, _ = sql_workflow
+    setup_sys_config.set("auto_review", True)
+    setup_sys_config.set("auto_review_db_type", "mysql")
+    setup_sys_config.set("auto_review_tag", instance_tag.tag_code)
+    setup_sys_config.set("auto_review_regex", "^drop")
+    setup_sys_config.set("auto_review_max_update_rows", 1000)
+    db_instance.instance_tag.add(instance_tag)
+    sql_workflow.sqlworkflowcontent.review_content = json.dumps(
+        [{"sql": "insert into t values (1)", "affected_rows": 1}]
+    )
+    sql_workflow.sqlworkflowcontent.save()
+    audit = AuditV2(workflow=sql_workflow, sys_config=setup_sys_config)
+
+    # 未配置白名单: 保持原有自动审批行为
+    setup_sys_config.set("auto_review_db_names", "")
+    assert audit.is_auto_review() is True
+
+    # 命中白名单（库名 / 实例名:库名）
+    setup_sys_config.set("auto_review_db_names", "other_db, some_db")
+    assert audit.is_auto_review() is True
+    setup_sys_config.set("auto_review_db_names", "some_ins:some_db")
+    assert audit.is_auto_review() is True
+
+    # 未命中白名单 -> 仍需人工审批
+    setup_sys_config.set("auto_review_db_names", "other_db")
+    assert audit.is_auto_review() is False
+    setup_sys_config.set("auto_review_db_names", "other_ins:some_db")
+    assert audit.is_auto_review() is False
+    setup_sys_config.set("auto_review_db_names", "some_ins:other_db")
+    assert audit.is_auto_review() is False
+
+    # 白名单不能绕过过滤正则：命中的库执行 DDL 仍需人工审批
+    setup_sys_config.set("auto_review_db_names", "some_db")
+    sql_workflow.sqlworkflowcontent.review_content = json.dumps(
+        [{"sql": "drop table t", "affected_rows": 0}]
+    )
+    sql_workflow.sqlworkflowcontent.save()
+    assert audit.is_auto_review() is False
+
+    # 白名单不能绕过实例标签：去掉标签后即使库命中也不自动审批
+    sql_workflow.sqlworkflowcontent.review_content = json.dumps(
+        [{"sql": "insert into t values (1)", "affected_rows": 1}]
+    )
+    sql_workflow.sqlworkflowcontent.save()
+    db_instance.instance_tag.remove(instance_tag)
+    assert audit.is_auto_review() is False
 
 
 @pytest.mark.parametrize(
